@@ -22,6 +22,11 @@ from tradingagents.dataflows.vendors.alpha_vantage.common import _make_api_reque
 
 logger = logging.getLogger(__name__)
 
+# v0.7.1 sent the close series for every price-based indicator, whatever the
+# caller passed. A different series would silently turn close_50_sma into an
+# average of opening prices, so the caller's series_type is not used.
+_SERIES_TYPE = "close"
+
 
 def served_names() -> list[str]:
     """The registry names that Alpha Vantage can serve."""
@@ -47,7 +52,9 @@ def get_indicator(
         interval: Time interval (daily, weekly, monthly)
         time_period: Kept for signature parity with the v0.7.1 function. The
             window comes from the registry and the ``indicator_params`` config.
-        series_type: The desired price type (close, open, high, low)
+        series_type: Kept for signature parity with the v0.7.1 function and
+            ignored: every price-based indicator reads the close series, as in
+            v0.7.1.
 
     Returns:
         String containing indicator values and description
@@ -73,7 +80,12 @@ def get_indicator(
             params["time_period"] = str(effective_params(indicator)["window"])
         params.update(spec.av_fixed_params)
         if spec.av_series_type:
-            params["series_type"] = series_type
+            if series_type != _SERIES_TYPE:
+                logger.debug(
+                    "Ignoring series_type=%r for %s; it always reads %r",
+                    series_type, indicator, _SERIES_TYPE,
+                )
+            params["series_type"] = _SERIES_TYPE
         params["datatype"] = "csv"
 
         data = _make_api_request(spec.av_function, params)

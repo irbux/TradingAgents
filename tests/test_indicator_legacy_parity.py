@@ -125,3 +125,54 @@ def test_alpha_vantage_request_and_text_match_v071(monkeypatch, name):
     assert len(calls["ported"]) == 1
     assert ported == legacy
     assert "No data available" not in ported
+
+
+# The names whose Alpha Vantage request carries a series_type.
+_SERIES_NAMES = tuple(
+    n for n in V071_ALPHA_VANTAGE_NAMES if n != "atr"
+)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("name", _SERIES_NAMES)
+@pytest.mark.parametrize("series_type", ["open", "high", "low"])
+def test_a_series_type_override_does_not_change_a_close_indicator(monkeypatch, name, series_type):
+    """v0.7.1 always read the close series. A caller's series_type must not
+    turn close_50_sma into an average of opening prices."""
+    csv = _av_csv()
+    calls: list = []
+
+    def fake_request(function, params):
+        calls.append((function, dict(params)))
+        return csv
+
+    monkeypatch.setattr(av, "_make_api_request", fake_request)
+
+    with_close = av.get_indicator("AAPL", name, "2026-06-04", 10, series_type="close")
+    with_override = av.get_indicator("AAPL", name, "2026-06-04", 10, series_type=series_type)
+
+    assert with_override == with_close
+    assert calls[1] == calls[0]
+    assert calls[1][1]["series_type"] == "close"
+
+
+@pytest.mark.unit
+def test_a_series_type_override_matches_v071_for_close_50_sma(monkeypatch):
+    csv = _av_csv()
+    calls: dict[str, list] = {"legacy": [], "ported": []}
+
+    def recorder(key):
+        def fake_request(function, params):
+            calls[key].append((function, dict(params)))
+            return csv
+        return fake_request
+
+    monkeypatch.setattr(legacy_av, "_make_api_request", recorder("legacy"))
+    monkeypatch.setattr(av, "_make_api_request", recorder("ported"))
+
+    legacy = legacy_av.get_indicator("AAPL", "close_50_sma", "2026-06-04", 10, series_type="open")
+    ported = av.get_indicator("AAPL", "close_50_sma", "2026-06-04", 10, series_type="open")
+
+    assert ported == legacy
+    assert calls["ported"] == calls["legacy"]
+    assert calls["ported"][0][1]["series_type"] == "close"

@@ -456,13 +456,28 @@ def effective_params(name: str, indicator_params: dict | None = None) -> dict:
     ``indicator_params`` key); when None, it is read from the live config.
     Unknown override keys are ignored so a config typo cannot produce a
     malformed stockstats column. A ``window`` override must be an ``int`` of 1
-    or more; any other value raises ``ValueError``.
+    or more; any other value raises ``ValueError``. An override that is not a
+    dict (e.g. ``{"supertrend": 14}``) also raises ``ValueError``.
     """
     spec = get_spec(name)
     if indicator_params is None:
         indicator_params = get_config().get("indicator_params") or {}
+    if not isinstance(indicator_params, dict):
+        raise ValueError(
+            f"indicator_params must be a dict of name -> parameter dict, "
+            f"got {type(indicator_params).__name__}"
+        )
     params = dict(spec.default_params)
-    overrides = indicator_params.get(name) or {}
+    overrides = indicator_params.get(name)
+    if overrides is None:
+        overrides = {}
+    if not isinstance(overrides, dict):
+        # A malformed config value (e.g. {"supertrend": 14}) would otherwise
+        # raise AttributeError on .items() and end the run.
+        raise ValueError(
+            f"indicator_params[{name!r}] must be a dict such as {{'window': 14}}, "
+            f"got {overrides!r}"
+        )
     params.update({k: v for k, v in overrides.items() if k in params})
     if "window" in params:
         window = params["window"]

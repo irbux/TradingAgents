@@ -118,6 +118,39 @@ class TestWindowValidation:
 
 
 @pytest.mark.unit
+class TestMalformedOverride:
+    """An override that is not a dict must raise a clear ValueError, not an
+    AttributeError that would end the run."""
+
+    @pytest.mark.parametrize("bad", [14, [1, 2]], ids=["int", "list"])
+    def test_non_dict_override_raises_value_error(self, bad):
+        with pytest.raises(ValueError, match=r"indicator_params\['supertrend'\] must be a dict"):
+            reg.effective_params("supertrend", {"supertrend": bad})
+
+    @pytest.mark.parametrize("bad", [14, [1, 2]], ids=["int", "list"])
+    def test_non_dict_override_from_config_reaches_the_tool_as_text(
+        self, monkeypatch, indicator_params, bad
+    ):
+        from tradingagents.agents.tools import get_indicators
+
+        _patch_market(monkeypatch, _ohlcv([100 + i for i in range(320)]))
+        indicator_params({"supertrend": bad})
+        out = get_indicators.func("AAPL", "supertrend", "2026-06-04", 30, trade_date="2026-06-04")
+        assert "indicator_params['supertrend'] must be a dict" in out
+
+    def test_falsy_non_dict_override_is_rejected_too(self):
+        with pytest.raises(ValueError, match="must be a dict"):
+            reg.effective_params("supertrend", {"supertrend": 0})
+
+    def test_non_dict_indicator_params_raises_value_error(self):
+        with pytest.raises(ValueError, match="indicator_params must be a dict"):
+            reg.effective_params("rsi", [("rsi", {"window": 7})])
+
+    def test_other_names_are_not_affected(self):
+        assert reg.effective_params("rsi", {"supertrend": 14}) == {"window": 14}
+
+
+@pytest.mark.unit
 class TestWindowToolRespectsOverrides:
     def test_rsi_window_7_matches_direct_stockstats_rsi_7(self, monkeypatch, indicator_params):
         frame = _ohlcv([100 + ((i * 7) % 13) - 6 for i in range(120)])
