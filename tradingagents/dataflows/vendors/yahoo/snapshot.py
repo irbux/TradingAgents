@@ -16,16 +16,32 @@ import pandas as pd
 from stockstats import wrap
 
 from tradingagents.dataflows.errors import NoMarketDataError
+from tradingagents.dataflows.indicator_registry import (
+    INDICATORS,
+    effective_params,
+    resolve_column,
+    snapshot_indicators,
+)
 from tradingagents.dataflows.symbols import normalize_symbol
 from tradingagents.dataflows.vendors.yahoo.common import price_text
 from tradingagents.dataflows.vendors.yahoo.ohlcv import load_ohlcv
 
 # A fixed, common indicator set so the snapshot is the same shape every run.
-DEFAULT_SNAPSHOT_INDICATORS: tuple[str, ...] = (
-    "close_10_ema", "close_50_sma", "close_200_sma",
-    "rsi", "boll", "boll_ub", "boll_lb",
-    "macd", "macds", "macdh", "atr",
-)
+# The 11 v0.7.1 rows keep their order; the registry appends mfi, adx and kdjk.
+DEFAULT_SNAPSHOT_INDICATORS: tuple[str, ...] = snapshot_indicators()
+
+
+def _column_and_scale(name: str) -> tuple[str, float]:
+    """The stockstats column and scale for a snapshot row.
+
+    A registry name resolves exactly like the get_indicators tool, so the
+    agent's two sources agree. Any other name is read as a raw stockstats
+    column, as in v0.7.1.
+    """
+    spec = INDICATORS.get(name)
+    if spec is None or spec.stockstats_column is None:
+        return name, 1.0
+    return resolve_column(name, effective_params(name)), spec.scale
 
 
 def _verified_rows(symbol: str, as_of_date: str) -> pd.DataFrame:
@@ -81,8 +97,14 @@ def build_verified_market_snapshot(
     indicator_values: dict[str, str] = {}
     for name in selected:
         try:
-            stock_df[name]  # triggers stockstats calculation
-            indicator_values[name] = _fmt(stock_df.iloc[-1][name])
+            column, scale = _column_and_scale(name)
+            stock_df[column]  # triggers stockstats calculation
+            value = stock_df.iloc[-1][column]
+            # Rescale exactly like the get_indicators tool (stockstats mfi is
+            # 0-1, reported as 0-100).
+            if scale != 1.0 and not pd.isna(value):
+                value = float(value) * scale
+            indicator_values[name] = _fmt(value)
         except Exception as exc:  # noqa: BLE001 — one bad indicator shouldn't sink the snapshot
             indicator_values[name] = f"N/A ({type(exc).__name__})"
 

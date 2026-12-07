@@ -207,7 +207,7 @@ def test_the_news_window_includes_the_analysis_day(monkeypatch):
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("indicator", ["vwma", "mfi"])
+@pytest.mark.parametrize("indicator", ["vwma", "kdjk"])
 def test_an_indicator_this_vendor_lacks_lets_the_next_one_serve_it(indicator):
     """Returning prose counts as success to the router, so the chain stops at a
     vendor that cannot compute the indicator while the next one can."""
