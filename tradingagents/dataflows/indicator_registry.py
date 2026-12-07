@@ -456,24 +456,28 @@ def effective_params(name: str, indicator_params: dict | None = None) -> dict:
     ``indicator_params`` key); when None, it is read from the live config.
     Unknown override keys are ignored so a config typo cannot produce a
     malformed stockstats column. A ``window`` override must be an ``int`` of 1
-    or more; any other value raises ``ValueError``. An override that is not a
-    dict (e.g. ``{"supertrend": 14}``) also raises ``ValueError``.
+    or more; any other value raises ``ValueError``. A configured
+    ``indicator_params`` that is not a dict (e.g. ``[]`` or ``False``) and a
+    per-name override that is not a dict (e.g. ``{"supertrend": 14}`` or
+    ``{"supertrend": None}``) also raise ``ValueError``. Only an absent key
+    falls back to the defaults.
     """
     spec = get_spec(name)
     if indicator_params is None:
-        indicator_params = get_config().get("indicator_params") or {}
+        # Only an absent key means "no overrides". A falsy non-dict value
+        # ([], False, 0, "") is malformed and must raise below.
+        indicator_params = get_config().get("indicator_params", {})
     if not isinstance(indicator_params, dict):
         raise ValueError(
             f"indicator_params must be a dict of name -> parameter dict, "
             f"got {type(indicator_params).__name__}"
         )
     params = dict(spec.default_params)
-    overrides = indicator_params.get(name)
-    if overrides is None:
-        overrides = {}
+    # An absent name has no overrides. A name present with a non-dict value,
+    # None included, is malformed: it would otherwise raise AttributeError on
+    # .items() and end the run, or silently apply the default window.
+    overrides = indicator_params.get(name, {})
     if not isinstance(overrides, dict):
-        # A malformed config value (e.g. {"supertrend": 14}) would otherwise
-        # raise AttributeError on .items() and end the run.
         raise ValueError(
             f"indicator_params[{name!r}] must be a dict such as {{'window': 14}}, "
             f"got {overrides!r}"

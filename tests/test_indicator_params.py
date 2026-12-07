@@ -146,6 +146,34 @@ class TestMalformedOverride:
         with pytest.raises(ValueError, match="indicator_params must be a dict"):
             reg.effective_params("rsi", [("rsi", {"window": 7})])
 
+    def test_explicit_none_override_raises_value_error(self):
+        """{"supertrend": None} must not silently select the default window."""
+        with pytest.raises(ValueError, match=r"indicator_params\['supertrend'\] must be a dict"):
+            reg.effective_params("supertrend", {"supertrend": None})
+
+    def test_explicit_none_override_in_config_raises_value_error(self, indicator_params):
+        indicator_params({"supertrend": None})
+        with pytest.raises(ValueError, match=r"indicator_params\['supertrend'\] must be a dict"):
+            reg.effective_params("supertrend")
+
+    @pytest.mark.parametrize("bad", [[], False, 0, "", None], ids=["list", "false", "zero", "empty_str", "none"])
+    def test_falsy_non_dict_config_value_raises_value_error(self, bad):
+        """A falsy malformed top-level value must not be replaced by {}."""
+        from tradingagents.dataflows import config as config_module
+
+        config_module._config["indicator_params"] = bad  # set_config would merge, not replace
+        with pytest.raises(ValueError, match="indicator_params must be a dict"):
+            reg.effective_params("rsi")
+
+    def test_absent_config_key_uses_defaults(self):
+        from tradingagents.dataflows import config as config_module
+
+        del config_module._config["indicator_params"]
+        assert reg.effective_params("rsi") == {"window": 14}
+
+    def test_empty_dict_config_uses_defaults(self):
+        assert reg.effective_params("supertrend") == {"window": 14}
+
     def test_other_names_are_not_affected(self):
         assert reg.effective_params("rsi", {"supertrend": 14}) == {"window": 14}
 
