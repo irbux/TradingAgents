@@ -12,10 +12,12 @@ from tradingagents.dataflows.vendors.alpha_vantage import (
     get_fundamentals as get_alpha_vantage_fundamentals,
     get_global_news as get_alpha_vantage_global_news,
     get_income_statement as get_alpha_vantage_income_statement,
-    get_indicator as get_alpha_vantage_indicator,
     get_insider_transactions as get_alpha_vantage_insider_transactions,
     get_news as get_alpha_vantage_news,
     get_stock as get_alpha_vantage_stock,
+)
+from tradingagents.dataflows.vendors.alpha_vantage.registry_indicators import (
+    get_indicator as get_alpha_vantage_indicator,
 )
 from tradingagents.dataflows.vendors.fred import get_macro_data as get_fred_macro_data
 from tradingagents.dataflows.vendors.polymarket import (
@@ -33,11 +35,9 @@ from tradingagents.dataflows.vendors.yahoo.fundamentals import (
     get_income_statement as get_yfinance_income_statement,
     get_insider_transactions as get_yfinance_insider_transactions,
 )
-from tradingagents.dataflows.vendors.yahoo.market import (
-    get_stock_stats_indicators_window,
-    get_YFin_data_online,
-)
+from tradingagents.dataflows.vendors.yahoo.market import get_YFin_data_online
 from tradingagents.dataflows.vendors.yahoo.news import get_global_news_yfinance, get_news_yfinance
+from tradingagents.dataflows.vendors.yahoo.registry_indicators import get_indicator_window
 
 logger = logging.getLogger(__name__)
 
@@ -103,7 +103,7 @@ VENDOR_METHODS = {
     # technical_indicators
     "get_indicators": {
         "alpha_vantage": get_alpha_vantage_indicator,
-        "yfinance": get_stock_stats_indicators_window,
+        "yfinance": get_indicator_window,
     },
     # fundamental_data
     "get_fundamentals": {

@@ -45,6 +45,8 @@ def yahoo(monkeypatch, tmp_path):
 @pytest.mark.parametrize("tool, args", [
     pytest.param(get_stock_data, ("AAPL", "2026-09-10", DAY), id="stock_data"),
     pytest.param(get_indicators, ("AAPL", "rsi", DAY, 5), id="indicators"),
+    pytest.param(get_indicators, ("AAPL", "obv", DAY, 5), id="indicators_obv"),
+    pytest.param(get_indicators, ("AAPL", "supertrend", DAY, 5), id="indicators_supertrend"),
     pytest.param(get_verified_market_snapshot, ("AAPL", DAY), id="snapshot"),
     pytest.param(get_news, ("AAPL", "2026-09-10", DAY), id="news"),
     pytest.param(get_global_news, (DAY, 7, 5), id="global_news"),
