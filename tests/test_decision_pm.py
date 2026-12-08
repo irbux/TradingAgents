@@ -1,210 +1,273 @@
-"""The Portfolio Manager's decision step: call limits, correction and prompt (trada-0002)."""
+"""The Portfolio Manager's decision step (trada-0002, tests T15, T16, T25 and the prompt).
+
+``decide`` makes at most 2 model calls, checks a buy or sell against the
+market analyst's observation only, and makes no network request.
+"""
 
 from __future__ import annotations
 
+import socket
 from unittest.mock import MagicMock
 
-import pandas as pd
 import pytest
 from langchain_core.messages import AIMessage
 
+from tests import decision_sample_run as sample
+from tests.support import decision_states as ds
 from tradingagents.agents.managers.portfolio_manager import create_portfolio_manager
-from tradingagents.dataflows import reference_price
-from tradingagents.dataflows.vendors.yahoo import snapshot
-from tradingagents.decision.fields import DecisionFields
-from tradingagents.decision.pm import correction_prompt, decide
+from tradingagents.dataflows import price_observation, router, us_sessions
+from tradingagents.dataflows.vendors.yahoo import ohlcv
+from tradingagents.decision import pm
+from tradingagents.decision.fields import DecisionFields, render_block
 
-STATE = {"company_of_interest": "NVDA", "trade_date": "2026-01-09"}
-BASE = {"executive_summary": "s", "investment_thesis": "t"}
 COMPLETE = {"price_target": 120.0, "confidence": 0.7, "horizon_days": 90}
-REFERENCE = (100.5, "2026-01-09")
+NO_TARGET = {"price_target": None, "confidence": 0.7, "horizon_days": 90}
+NARRATIVE = ds.NARRATIVE
 
 
-def _decision(rating="Overweight", **fields):
-    return DecisionFields(rating=rating, **BASE, **fields)
+@pytest.fixture(autouse=True)
+def clock(monkeypatch):
+    monkeypatch.setattr(us_sessions, "utcnow", sample.Clock(price_observation.parse_time(ds.DECIDED)))
 
 
-def _models(structured_answers=None, texts=(), structured=True):
-    """``(llm, structured_llm)``; each answer list is served in order."""
+def decision(rating="Overweight", **fields):
+    return DecisionFields(rating=rating, executive_summary="s", investment_thesis="t", **fields)
+
+
+def free_text(rating="Overweight", target="120", confidence="0.7", horizon="90") -> str:
+    values = {"Price Target": target, "Confidence": confidence, "Horizon Days": horizon}
+    return f"{NARRATIVE}\n\n**Rating**: {rating}\n\n" + render_block(values)
+
+
+def models(structured=(), texts=(), has_structured=True):
+    """``(llm, structured_llm)``; each answer is served in order; an exception is raised."""
     llm = MagicMock()
-    llm.invoke.side_effect = [AIMessage(content=t) for t in texts]
-    if not structured:
+    llm.invoke.side_effect = [t if isinstance(t, Exception) else AIMessage(content=t) for t in texts]
+    if not has_structured:
         return llm, None
     structured_llm = MagicMock()
-    structured_llm.invoke.side_effect = list(structured_answers or [])
+    structured_llm.invoke.side_effect = list(structured)
     return llm, structured_llm
 
 
-def _calls(llm, structured_llm):
+def calls(llm, structured_llm):
     return llm.invoke.call_count + (structured_llm.invoke.call_count if structured_llm else 0)
 
 
-def _lookup(found=REFERENCE):
-    seen = []
-
-    def lookup(ticker, trade_date):
-        seen.append((ticker, trade_date))
-        return found
-    lookup.seen = seen
-    return lookup
+def state(**changes):
+    final = ds.state()
+    final.pop("decision_fields")
+    final.update(changes)
+    return final
 
 
 @pytest.mark.unit
 def test_a_complete_structured_answer_makes_one_call():
-    llm, structured_llm = _models([_decision(**COMPLETE)])
-    text, rating, fields = decide(llm, structured_llm, "prompt", STATE, lookup=_lookup())
-    assert _calls(llm, structured_llm) == 1
+    llm, structured_llm = models([decision(**COMPLETE)])
+    text, rating, fields = pm.decide(llm, structured_llm, "prompt", state())
+    assert calls(llm, structured_llm) == 1
     assert rating == "Overweight"
-    assert fields["target_price"] == 120.0 and fields["confidence"] == 0.7 and fields["horizon_days"] == 90
-    assert fields["reference_price"] == 100.5 and fields["reference_price_date"] == "2026-01-09"
+    assert (fields["target_price"], fields["confidence"], fields["horizon_days"]) == (120.0, 0.7, 90)
     assert fields["source"] == "structured" and fields["retried"] is False
-    assert "**Horizon Days**: 90" in text
+    assert fields["observation_capture_id"] == ds.CAPTURE_ID and fields["observation_violations"] == []
+    assert fields["decided_at"] == ds.DECIDED and fields["evidence_cutoff"] == ds.DECIDED
+    assert text.rstrip().endswith("Current Price: not provided")
 
 
 @pytest.mark.unit
 @pytest.mark.parametrize("corrected", [True, False])
 def test_an_incomplete_buy_makes_two_calls_never_three(corrected):
-    second = _decision(**COMPLETE) if corrected else _decision(confidence=0.7, horizon_days=90)
-    llm, structured_llm = _models([_decision(confidence=0.7, horizon_days=90), second])
-    _, _, fields = decide(llm, structured_llm, "prompt", STATE, lookup=_lookup())
-    assert _calls(llm, structured_llm) == 2
-    assert fields["retried"] is True
+    second = decision(**COMPLETE) if corrected else decision(**NO_TARGET)
+    llm, structured_llm = models([decision(**NO_TARGET), second, decision(**COMPLETE)])
+    _, _, fields = pm.decide(llm, structured_llm, "prompt", state())
+    assert calls(llm, structured_llm) == 2
+    assert fields["retried"] is True and fields["correction_error"] is None
     assert fields["target_price"] == (120.0 if corrected else None)
     correction = structured_llm.invoke.call_args_list[1].args[0]
     assert correction.startswith("prompt") and "Correction required" in correction
     assert "no valid Price Target" in correction
+    assert "100.5" in correction and "2026-12-08" in correction
+    assert "Do not invent a target" in correction
 
 
 @pytest.mark.unit
-def test_a_failed_correction_keeps_the_first_answer():
-    llm, structured_llm = _models([_decision(confidence=0.7, horizon_days=90), RuntimeError("boom")])
-    text, rating, fields = decide(llm, structured_llm, "prompt", STATE, lookup=_lookup())
-    assert _calls(llm, structured_llm) == 2
+def test_a_wrong_side_target_gets_one_correction():
+    llm, structured_llm = models([decision(**{**COMPLETE, "price_target": 90.0}), decision(**COMPLETE)])
+    _, _, fields = pm.decide(llm, structured_llm, "prompt", state())
+    assert calls(llm, structured_llm) == 2 and fields["target_price"] == 120.0
+    assert "wrong side" in structured_llm.invoke.call_args_list[1].args[0]
+
+
+@pytest.mark.unit
+def test_a_hold_without_target_makes_one_call():
+    llm, structured_llm = models([decision("Hold")])
+    _, rating, fields = pm.decide(llm, structured_llm, "prompt", state())
+    assert calls(llm, structured_llm) == 1 and rating == "Hold" and fields["retried"] is False
+    assert fields["observation_violations"] is None
+
+
+@pytest.mark.unit
+def test_structured_failure_then_free_text_makes_two_calls():
+    llm, structured_llm = models([RuntimeError("schema rejected")], [free_text(target="not provided")])
+    text, rating, fields = pm.decide(llm, structured_llm, "prompt", state())
+    assert calls(llm, structured_llm) == 2
+    assert fields["source"] == "free_text" and fields["retried"] is False
+    assert rating == "Overweight" and fields["target_price"] is None and fields["fields_block"] == "ok"
+
+
+@pytest.mark.unit
+def test_no_structured_support_makes_at_most_two_free_text_calls():
+    llm, _ = models(texts=[free_text(target="not provided"), free_text(), free_text()], has_structured=False)
+    _, _, fields = pm.decide(llm, None, "prompt", state())
+    assert llm.invoke.call_count == 2
+    assert fields["source"] == "free_text" and fields["retried"] is True and fields["target_price"] == 120.0
+
+
+@pytest.mark.unit
+def test_an_error_of_the_first_free_text_call_is_raised():
+    llm, _ = models(texts=[RuntimeError("provider down")], has_structured=False)
+    with pytest.raises(RuntimeError):
+        pm.decide(llm, None, "prompt", state())
+
+
+# T15: a failed correction keeps the first answer, with a stable code.
+
+@pytest.mark.unit
+def test_no_structured_answer():
+    llm, structured_llm = models([decision(**NO_TARGET), RuntimeError("boom")])
+    text, rating, fields = pm.decide(llm, structured_llm, "prompt", state())
+    assert calls(llm, structured_llm) == 2 and llm.invoke.call_count == 0
+    assert (fields["retried"], fields["correction_error"]) == (True, "no_structured_answer")
     assert rating == "Overweight" and fields["confidence"] == 0.7 and fields["target_price"] is None
 
 
 @pytest.mark.unit
-def test_an_inconsistent_target_gets_one_correction_that_names_the_close():
-    llm, structured_llm = _models([_decision(price_target=90.0, confidence=0.7, horizon_days=90),
-                                   _decision(**COMPLETE)])
-    _, _, fields = decide(llm, structured_llm, "prompt", STATE, lookup=_lookup())
-    correction = structured_llm.invoke.call_args_list[1].args[0]
-    assert "wrong side of the latest verified close" in correction
-    assert "100.5 on 2026-01-09" in correction
-    assert "Do not invent a target" in correction
-    assert "copy the current, entry, or stop price" in correction
-    assert fields["target_price"] == 120.0
-
-
-@pytest.mark.unit
-@pytest.mark.parametrize("rating", ["Hold"])
-def test_a_hold_without_target_makes_one_call_and_no_lookup(rating):
-    llm, structured_llm = _models([_decision(rating=rating)])
-    lookup = _lookup()
-    _, got, fields = decide(llm, structured_llm, "prompt", STATE, lookup=lookup)
-    assert _calls(llm, structured_llm) == 1
-    assert got == "Hold" and lookup.seen == []
-    assert fields["retried"] is False and fields["reference_price"] is None
-
-
-@pytest.mark.unit
-def test_review_gets_no_correction():
-    llm, structured_llm = _models(texts=["No call today."], structured=False)
-    _, rating, fields = decide(llm, structured_llm, "prompt", STATE, lookup=_lookup())
-    assert rating == "REVIEW" and llm.invoke.call_count == 1 and fields["retried"] is False
-
-
-@pytest.mark.unit
-def test_a_structured_failure_then_free_text_makes_two_calls():
-    llm, structured_llm = _models([RuntimeError("bad json")], texts=["**Rating**: Buy\n\nNo target."])
-    text, rating, fields = decide(llm, structured_llm, "prompt", STATE, lookup=_lookup())
-    assert _calls(llm, structured_llm) == 2
-    assert rating == "Buy" and text == "**Rating**: Buy\n\nNo target."
-    assert fields["source"] == "free_text" and fields["retried"] is False
-    assert fields["target_price"] is None
-
-
-@pytest.mark.unit
-@pytest.mark.parametrize("second, target", [
-    ("**Rating**: Buy\n**Price Target**: 120\n**Confidence**: 0.7\n**Horizon Days**: 90", 120.0),
-    ("I cannot answer.", None),   # no rating: keep the first answer
+@pytest.mark.parametrize("second, code, error_type", [
+    (TimeoutError("slow"), "call_failed", "TimeoutError"),
+    ("", "empty_response", None),
+    ("   \n ", "empty_response", None),
+    (f"{NARRATIVE}\n\nNo rating here.", "unusable_answer", None),
 ])
-def test_without_structured_support_at_most_two_free_text_calls(second, target):
-    first = "**Rating**: Buy\n**Price Target**: not provided"
-    llm, structured_llm = _models(texts=[first, second], structured=False)
-    text, rating, fields = decide(llm, structured_llm, "prompt", STATE, lookup=_lookup())
+def test_free_text_correction_errors(second, code, error_type):
+    first = free_text(target="not provided")
+    llm, _ = models(texts=[first, second, free_text()], has_structured=False)
+    text, rating, fields = pm.decide(llm, None, "prompt", state())
     assert llm.invoke.call_count == 2
-    assert rating == "Buy" and fields["target_price"] == target
-    assert fields["source"] == "free_text" and fields["retried"] is True
-    assert text == (second if target else first)
+    assert text == first and rating == "Overweight" and fields["target_price"] is None
+    assert (fields["retried"], fields["correction_error"], fields["correction_error_type"]) == (True, code, error_type)
 
 
 @pytest.mark.unit
-def test_a_free_text_answer_with_all_fields_makes_one_call():
-    text = ("**Rating**: Sell\n**Current Price**: 100.5\n**Price Target**: 80\n**Confidence**: 65%\n"
-            "**Time Horizon**: 3-6 months")
-    llm, structured_llm = _models(texts=[text], structured=False)
-    _, rating, fields = decide(llm, structured_llm, "prompt", STATE, lookup=_lookup())
-    assert llm.invoke.call_count == 1
-    assert rating == "Sell"
-    assert (fields["target_price"], fields["confidence"], fields["horizon_days"]) == (80.0, 0.65, 90)
+def test_structured_unusable_answer():
+    llm, structured_llm = models([decision(**NO_TARGET), MagicMock(rating=MagicMock(value="Unrated"))])
+    _, rating, fields = pm.decide(llm, structured_llm, "prompt", state())
+    assert calls(llm, structured_llm) == 2
+    assert rating == "Overweight" and fields["correction_error"] == "unusable_answer"
+
+
+# No correction when a new answer cannot make the decision complete.
+
+@pytest.mark.unit
+@pytest.mark.parametrize("changes, violations", [
+    ({"price_observation": {}}, ["observation_missing"]),
+    ({"price_observation": {"status": "no_data"}}, ["observation_no_data"]),
+    ({"price_observation": ds.observation(acquired_at="2026-12-08T21:10:00Z")}, ["observation_before_floor"]),
+    ({"company_of_interest": "NVDA"}, None),
+    ({"company_of_interest": "WTI"}, None),
+])
+def test_no_correction_without_a_valid_observation_or_a_listed_instrument(changes, violations):
+    llm, structured_llm = models([decision(**NO_TARGET), decision(**COMPLETE)])
+    _, _, fields = pm.decide(llm, structured_llm, "prompt", state(**changes))
+    assert calls(llm, structured_llm) == 1 and fields["retried"] is False
+    assert fields["observation_capture_id"] is None
+    if violations is not None:
+        assert fields["observation_violations"] == violations
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("lookup", [lambda t, d: (_ for _ in ()).throw(OSError("offline")), lambda t, d: None])
-def test_a_lookup_that_fails_gives_no_reference_and_no_error(lookup):
-    llm, structured_llm = _models([_decision(**COMPLETE)])
-    _, _, fields = decide(llm, structured_llm, "prompt", STATE, lookup=lookup)
-    assert fields["reference_price"] is None and fields["reference_price_date"] is None
-    assert _calls(llm, structured_llm) == 1
+def test_the_model_price_never_checks_the_target():
+    """No observation: the model's own current price does not make the target checkable."""
+    llm, structured_llm = models([decision(**{**COMPLETE, "price_target": 100.0, "current_price": 90.0})])
+    _, _, fields = pm.decide(llm, structured_llm, "prompt", state(price_observation={}))
+    assert calls(llm, structured_llm) == 1
+    assert fields["current_price"] == 90.0 and fields["observation_capture_id"] is None
 
 
 @pytest.mark.unit
-def test_without_a_close_the_model_current_price_checks_the_target():
-    llm, structured_llm = _models([_decision(current_price=100.0, price_target=95.0, confidence=0.7,
-                                             horizon_days=90), _decision(current_price=100.0, **COMPLETE)])
-    _, _, fields = decide(llm, structured_llm, "prompt", STATE, lookup=_lookup(None))
-    assert _calls(llm, structured_llm) == 2 and fields["target_price"] == 120.0
+def test_a_session_count_is_converted():
+    llm, structured_llm = models([decision(**{**COMPLETE, "horizon_days": "10 trading days"})])
+    _, _, fields = pm.decide(llm, structured_llm, "prompt", state())
+    assert fields["horizon_days"] == 14 and fields["horizon_days_source"] == "converted_from_sessions"
+
+
+# T16 and T25: no vendor, no socket, at most 1 observation check per answer.
+
+def _refuse(*args, **kwargs):
+    raise AssertionError("the decision path made a vendor or network call")
+
+
+@pytest.fixture
+def no_network(monkeypatch):
+    from curl_cffi import requests as curl_requests
+
+    for method, vendors in router.VENDOR_METHODS.items():
+        monkeypatch.setitem(router.VENDOR_METHODS, method, dict.fromkeys(vendors, _refuse))
+    monkeypatch.setattr(ohlcv, "load_ohlcv", _refuse)
+    monkeypatch.setattr(ohlcv.yf, "Ticker", _refuse)
+    monkeypatch.setattr(socket.socket, "connect", _refuse)
+    monkeypatch.setattr(socket, "getaddrinfo", _refuse)
+    monkeypatch.setattr(curl_requests.Session, "request", _refuse)
+    checks = []
+    real = pm.check_observation
+    monkeypatch.setattr(pm, "check_observation", lambda *a, **k: checks.append(1) or real(*a, **k))
+    return checks
 
 
 @pytest.mark.unit
-def test_correction_prompt_without_a_reference_close():
-    text = correction_prompt("p", ["missing_confidence", "missing_horizon_days"], None)
-    assert "no valid Confidence" in text and "no valid Horizon Days" in text
-    assert "latest verified close is" not in text
+@pytest.mark.parametrize("answers, changes, expected_checks", [
+    ([decision(**COMPLETE)], {}, 1),
+    ([decision(**NO_TARGET), decision(**COMPLETE)], {}, 1),
+    ([decision(**COMPLETE)], {"price_observation": {}}, 1),
+    ([decision("Hold")], {}, 0),
+    ([decision(**COMPLETE)], {"company_of_interest": "NVDA"}, 1),
+])
+def test_decide_makes_no_vendor_call(no_network, answers, changes, expected_checks):
+    llm, structured_llm = models(answers)
+    pm.decide(llm, structured_llm, "prompt", state(**changes))
+    assert len(no_network) == expected_checks
 
 
-# ---------------------------------------------------------------------------
-# The node and its prompt
-# ---------------------------------------------------------------------------
+# The prompt (PR #79 tests/test_structured_agent_prompts.py, adapted).
 
 RISK = {"history": "h", "aggressive_history": "a", "conservative_history": "c", "neutral_history": "n",
         "current_aggressive_response": "", "current_conservative_response": "",
         "current_neutral_response": "", "latest_speaker": "Neutral", "count": 1}
 
 
-def _node_state(**extra):
-    return {"company_of_interest": "NVDA", "trade_date": "2026-01-09", "risk_debate_state": RISK,
+def node_state(**extra):
+    return {"company_of_interest": "SPY", "trade_date": "2026-12-08", "risk_debate_state": RISK,
             "investment_plan": "plan", "trader_investment_plan": "trader plan", **extra}
 
 
 @pytest.mark.unit
-def test_the_prompt_has_the_market_report_and_the_four_labels(monkeypatch):
-    monkeypatch.setattr(reference_price, "_verified_rows", lambda *a: (_ for _ in ()).throw(OSError()))
+def test_the_prompt_has_the_market_report_and_the_four_labels():
     captured = []
     structured_llm = MagicMock()
-    structured_llm.invoke.side_effect = lambda p: captured.append(p) or _decision(rating="Hold")
+    structured_llm.invoke.side_effect = lambda p: captured.append(p) or decision("Hold")
     llm = MagicMock()
     llm.with_structured_output.return_value = structured_llm
 
-    result = create_portfolio_manager(llm)(_node_state(market_report="Verified 2026-01-09 close: $100.5",
-                                                       fundamentals_report="P/E 30"))
+    result = create_portfolio_manager(llm)(node_state(market_report="Verified 2026-12-08 close: $100.5",
+                                                      fundamentals_report="P/E 30"))
 
     llm.with_structured_output.assert_called_once_with(DecisionFields)
     prompt = captured[0]
-    assert "Verified 2026-01-09 close: $100.5" in prompt and "P/E 30" in prompt
+    assert "Verified 2026-12-08 close: $100.5" in prompt and "P/E 30" in prompt
     for label in ("Current Price", "Price Target", "Confidence", "Horizon Days"):
         assert f"**{label}**" in prompt
+    assert "### Decision Fields" in prompt and "write nothing after them" in prompt
+    assert "one number in US dollars" in prompt and "no range and no alternatives" in prompt
+    assert "Underweight or Sell target lies below it" in prompt
     assert "Never substitute a current price, entry, or stop" in prompt
     assert result["decision_fields"]["source"] == "structured"
     assert result["final_rating"] == "Hold"
@@ -216,52 +279,19 @@ def test_the_prompt_names_missing_reports():
     llm = MagicMock()
     llm.with_structured_output.side_effect = NotImplementedError
     llm.invoke.side_effect = lambda p: captured.append(p) or AIMessage(content="**Rating**: Hold")
-    create_portfolio_manager(llm)(_node_state())
+    create_portfolio_manager(llm)(node_state())
     assert "No technical market report supplied." in captured[0]
     assert "No fundamentals report supplied." in captured[0]
 
 
-# ---------------------------------------------------------------------------
-# Reference close
-# ---------------------------------------------------------------------------
-
-
-def _prices(closes, end="2026-01-09"):
-    return pd.DataFrame({"Date": pd.bdate_range(end=end, periods=len(closes)), "Open": 1.0, "High": 1.0,
-                         "Low": 1.0, "Close": closes, "Volume": 1})
-
-
 @pytest.mark.unit
-def test_the_reference_close_is_the_last_row_on_or_before_the_date(monkeypatch):
-    frame = _prices([98.0, 99.0, 100.5, 250.0], end="2026-01-12")   # the last row is after the date
-    seen = {}
-    monkeypatch.setattr(snapshot, "load_ohlcv",
-                        lambda s, d, fill_gaps=True: seen.update(fill_gaps=fill_gaps) or frame.copy())
-    assert reference_price.latest_verified_close("NVDA", "2026-01-09") == (100.5, "2026-01-09")
-    assert seen["fill_gaps"] is False   # gaps are not filled
+def test_the_builder_and_the_writer_make_no_vendor_call(no_network, tmp_path):
+    from tradingagents.decision import build_decision_record, write_decision_file
 
-
-@pytest.mark.unit
-def test_a_missing_close_gives_no_reference(monkeypatch):
-    monkeypatch.setattr(snapshot, "load_ohlcv", lambda *a, **k: _prices([100.0, float("nan")]))
-    assert reference_price.latest_verified_close("NVDA", "2026-01-09") is None
-
-
-@pytest.mark.unit
-@pytest.mark.parametrize("symbol, day", [("", "2026-01-09"), ("NVDA", None)])
-def test_no_symbol_or_date_gives_no_reference(symbol, day):
-    assert reference_price.latest_verified_close(symbol, day) is None
-
-
-@pytest.mark.unit
-def test_a_data_error_gives_no_reference(monkeypatch):
-    def fail(*a, **k):
-        raise RuntimeError("vendor down")
-    monkeypatch.setattr(snapshot, "load_ohlcv", fail)
-    assert reference_price.latest_verified_close("NVDA", "2026-01-09") is None
-
-
-@pytest.mark.unit
-def test_the_lookup_reads_the_snapshot_rows():
-    """Pins the private upstream function the lookup reuses (risk R8)."""
-    assert reference_price._verified_rows is snapshot._verified_rows
+    llm, structured_llm = models([decision(**COMPLETE)])
+    final = state()
+    final["final_trade_decision"], final["final_rating"], final["decision_fields"] = pm.decide(
+        llm, structured_llm, "prompt", final)
+    record = build_decision_record(final, now=ds.NOW)
+    assert record["complete"] is True
+    assert write_decision_file(record, tmp_path).exists()

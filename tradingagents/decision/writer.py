@@ -1,4 +1,9 @@
-"""Write a decision record as ``<TICKER>_<trade_date>.json``, atomically."""
+"""Write a decision record as ``<TICKER>_<trade_date>.json``, atomically.
+
+A complete record, and a record with a target, can be written only as a
+``DecisionRecord`` that ``build_decision_record`` made. A plain dict is
+accepted only with ``complete=false`` and no ``target_price``.
+"""
 
 from __future__ import annotations
 
@@ -8,28 +13,52 @@ import os
 import tempfile
 from pathlib import Path
 
-from tradingagents.decision.record import DecisionContractError, validate_record
+from tradingagents.dataflows.price_observation import parse_day
+from tradingagents.decision.record import (
+    TICKER_PATTERN,
+    DecisionContractError,
+    DecisionRecord,
+    check_producer_rules,
+    validate_record,
+)
 
 
-def decision_file_name(record: dict) -> str:
-    """``<TICKER>_<trade_date>.json``: one file for each symbol and date."""
-    day = record.get("trade_date") or str(record.get("as_of", ""))[:10]
-    if not day:
-        raise DecisionContractError("a decision record needs a trade_date or an as_of to name its file")
-    return f"{record['ticker']}_{day}.json"
+def _accepted(record) -> dict:
+    if isinstance(record, DecisionRecord):
+        return record.as_dict()
+    if isinstance(record, dict):
+        if record.get("complete") is not False or "target_price" in record:
+            raise DecisionContractError(
+                "a plain dict can be written only with complete=false and no target_price; "
+                "use build_decision_record")
+        return json.loads(json.dumps(record, allow_nan=True))
+    raise DecisionContractError("write a DecisionRecord or an incomplete record without a target")
 
 
-def write_decision_file(record: dict, directory) -> Path:
-    """Validate the record, then write it; return the file's path.
+def decision_file_name(data: dict) -> str:
+    """``<TICKER>_<trade_date>.json`` from the 2 checked values only."""
+    trade_date = data.get("trade_date")
+    day = parse_day(trade_date)
+    if day is None:
+        raise DecisionContractError("trade_date must be a canonical YYYY-MM-DD calendar date")
+    ticker = data.get("ticker")
+    if not isinstance(ticker, str) or not TICKER_PATTERN.match(ticker):
+        raise DecisionContractError("ticker does not match the decision contract pattern")
+    return f"{ticker}_{day.isoformat()}.json"
 
-    An invalid record raises ``DecisionContractError`` and writes nothing. The
-    file is written to a temporary file in the same directory and moved into
-    place, so a reader never sees a partial file. A second write for the same
-    symbol and date replaces the file.
+
+def write_decision_file(record, directory) -> Path:
+    """Check the record, then write it; return the file's path.
+
+    Every check runs before the directory is made and before a temporary file
+    is opened, so a rejected record creates nothing and leaves an earlier
+    file byte for byte as it was.
     """
-    validate_record(record)
-    name = decision_file_name(record)
-    text = json.dumps(record, indent=2, allow_nan=False, ensure_ascii=False) + "\n"
+    data = _accepted(record)
+    validate_record(data)
+    check_producer_rules(data)
+    name = decision_file_name(data)
+    text = json.dumps(data, indent=2, allow_nan=False, ensure_ascii=False) + "\n"
 
     directory = Path(directory)
     directory.mkdir(parents=True, exist_ok=True)

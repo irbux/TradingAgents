@@ -1,48 +1,49 @@
-"""The decision's numeric fields: schema, rendering and parsers.
+"""The decision's numeric fields: schema, rendering, the field block and strict parsers.
 
-The Portfolio Manager states a target price, a confidence and a horizon with
-its rating. ``DecisionFields`` asks for them on the structured path; the
-parsers read them from free text when a provider gives only text, and from a
-saved decision text that predates ``decision_fields`` in the state.
+Every parser accepts a value only when the whole value matches its grammar,
+after surrounding white space and Markdown ``*`` are removed. It never reads a
+prefix of a longer text. Anything else is missing (``None``). The schema, the
+text path and the record builder use the same parsers.
 
-A bad value becomes ``None``. It never fails the whole decision: the decision
-record then says which field is missing (``complete=false``).
+Trade fields are read only from the manager's own field block (``### Decision
+Fields`` at the end of the decision). No other text is ever searched for them.
 
-The text parsers (``field``, ``clean_field_value``, ``parse_money``,
-``extract_price_target``) are ported from BichengWang/TradingAgents#79
-(``cli/report_fields.py``).
+The label reader ``field`` and ``clean_field_value`` are ported from
+BichengWang/TradingAgents#79 (``cli/report_fields.py``).
 """
 
 from __future__ import annotations
 
 import math
 import re
+from datetime import date, timedelta
 from typing import Any
 
-from pydantic import Field, field_validator
+from pydantic import Field, PrivateAttr, field_validator, model_validator
 
 from tradingagents.agents.schemas import PortfolioDecision, render_pm_decision
+from tradingagents.dataflows import us_sessions
 
 NOT_PROVIDED = "not provided"
+BLOCK_HEADING = "### Decision Fields"
+BLOCK_LABELS = ("Price Target", "Confidence", "Horizon Days", "Time Horizon", "Current Price")
 
-# Free-text confidence words, as PR #79 asked for them, and the number each
-# stands for.
+# Confidence words and the number each stands for (PR #79 vocabulary).
 CONFIDENCE_WORDS = {"low": 0.3, "medium": 0.6, "high": 0.8}
-
-# Calendar days for each unit of a free-text horizon ("3-6 months").
 _DAYS_PER_UNIT = {"day": 1, "week": 7, "month": 30, "quarter": 91, "year": 365}
+
+# Texts that hold no content (the PR #79 list).
+EMPTY_VALUES = {"n/a", "na", "none", "null", "nil", "-", "tbd", "unknown", NOT_PROVIDED,
+                "not available", "unavailable"}
 
 
 # ---------------------------------------------------------------------------
-# Text parsers (ported from PR #79)
+# Ported label reader (PR #79)
 # ---------------------------------------------------------------------------
 
 
 def field(text: str, name: str) -> str:
-    """The value of a labelled line (``**Name**: value``) or table row, or ``""``.
-
-    A value on the next line is read; a next line that is itself a label is not.
-    """
+    """The value of a labelled line (``**Name**: value``) or table row, or ``""``."""
     if not text:
         return ""
     m = re.search(
@@ -66,46 +67,16 @@ def clean_field_value(value: str) -> str:
     return value.strip().strip("*").strip()
 
 
-def parse_money(value: str) -> float | None:
-    """A single positive price from text such as ``$1,234.50``, else ``None``.
-
-    Percentages, ranges, durations and basis points are not prices.
-    """
-    value = value.strip().replace("**", "").replace(",", "")
-    m = re.match(r"^(?:[$€£¥]\s*)?([0-9]+(?:\.\d+)?(?:[eE][+-]?\d+)?)(?=$|\s|[();!?]|\.(?!\d))", value)
-    if not m or re.match(
-        r"\s*(?:%|(?:[-–—/]|to\b)\s*(?:[$€£¥]\s*)?\d|"
-        r"(?:[-–—]\s*)?(?:(?:business|trading)\s+)?"
-        r"(?:days?|weeks?|months?|quarters?|years?|hours?|minutes?|seconds?|[dwmqy]|"
-        r"percent(?:age)?|basis\s+points?|bps?|times|multiple)\b)",
-        value[m.end():], flags=re.I,
-    ):
-        return None
-    number = float(m.group(1))
-    return number if math.isfinite(number) and number > 0 else None
-
-
-def extract_price_target(decision_text: str) -> float | None:
-    """The decision's target price from its labelled lines, else ``None``."""
-    for name in (
-        "Price Target",
-        "Target Price",
-        "Near-term target",
-        "Medium-term target",
-        "Base-case target",
-        "Fair Value",
-        "Valuation Target",
-    ):
-        value = field(decision_text, name)
-        if value:
-            target = parse_money(value)
-            if target is not None:
-                return target
-    return None
+def has_content(value: Any) -> bool:
+    """Not empty and not a placeholder, after white space and Markdown marks are removed."""
+    if not isinstance(value, str):
+        return False
+    text = re.sub(r"[*_`#>]", "", value).strip().rstrip(".").strip().lower()
+    return bool(text) and text not in EMPTY_VALUES
 
 
 # ---------------------------------------------------------------------------
-# Value parsers shared by the schema validators and the text path
+# Strict parsers (section 6.2)
 # ---------------------------------------------------------------------------
 
 
@@ -113,102 +84,142 @@ def _is_number(value: Any) -> bool:
     return isinstance(value, (int, float)) and not isinstance(value, bool)
 
 
-def parse_price(value: Any) -> float | None:
-    """A positive, finite price, else ``None``.
+def _clean(value: str) -> str:
+    return value.strip().strip("*").strip()
 
-    ``None`` for a bool, NaN, infinity, 0, a negative number, a percentage, a
-    range, or anything that is not a single number.
-    """
+
+_PRICE = re.compile(
+    r"^(?:US\$|\$|USD\s?)?((?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?(?:[eE][+-]?\d+)?)(?:\s?USD)?\.?$")
+
+
+def parse_price(value: Any) -> float | None:
+    """1 whole-value positive price in US dollars, else ``None`` (rule 1)."""
     if _is_number(value):
         number = float(value)
-        return number if math.isfinite(number) and number > 0 else None
-    if isinstance(value, str):
-        return parse_money(value)
-    return None
+    elif isinstance(value, str):
+        m = _PRICE.match(_clean(value))
+        if not m:
+            return None
+        number = float(m.group(1).replace(",", ""))
+    else:
+        return None
+    return number if math.isfinite(number) and number > 0 else None
 
 
-_CONFIDENCE_NUMBER = re.compile(r"^(\d+(?:\.\d+)?|\.\d+)\s*(%)?(?=$|\s|[(),;])")
-_RANGE_AFTER = re.compile(r"\s*(?:[-–—/]|to\b)\s*\d", re.I)
+_CONF_NUMBER = re.compile(r"^(\d+(?:\.\d+)?(?:[eE][+-]?\d+)?|\.\d+)$")
+_CONF_PERCENT = re.compile(r"^(\d+(?:\.\d+)?)\s?%$")
+_CONF_LABEL = re.compile(r"^(low|medium|high)\.?$", re.I)
+
+
+def parse_confidence_detail(value: Any) -> tuple[float | None, str | None]:
+    """``(value, source)``; source is ``number``, ``percent`` or ``label`` (rule 2)."""
+    if _is_number(value):
+        number = float(value)
+        return (number, "number") if math.isfinite(number) and 0 <= number <= 1 else (None, None)
+    if not isinstance(value, str):
+        return None, None
+    text = _clean(value)
+    if m := _CONF_LABEL.match(text):
+        return CONFIDENCE_WORDS[m.group(1).lower()], "label"
+    if m := _CONF_PERCENT.match(text):
+        number = float(m.group(1)) / 100
+        return (number, "percent") if 0 <= number <= 1 else (None, None)
+    if m := _CONF_NUMBER.match(text):
+        number = float(m.group(1))
+        return (number, "number") if math.isfinite(number) and 0 <= number <= 1 else (None, None)
+    return None, None
 
 
 def parse_confidence(value: Any) -> float | None:
-    """A confidence from 0 to 1, else ``None``.
+    return parse_confidence_detail(value)[0]
 
-    Accepts a number from 0 to 1, a percentage ("65%" is 0.65), and the words
-    low, medium and high (0.3, 0.6, 0.8).
-    """
-    if _is_number(value):
-        number = float(value)
-        return number if math.isfinite(number) and 0 <= number <= 1 else None
+
+_DAYS_TEXT = re.compile(r"^(\d+)(?:\s?(?:calendar\s)?days?)?$", re.I)
+_SESSIONS_TEXT = re.compile(r"^(\d+)\s?(?:trading days?|business days?|sessions?)$", re.I)
+
+
+def parse_horizon(value: Any) -> tuple[int | None, int | None]:
+    """``(calendar_days, sessions)`` from a ``Horizon Days`` value (rule 3)."""
+    if isinstance(value, bool):
+        return None, None
+    if isinstance(value, int):
+        return (value, None) if value >= 1 else (None, None)
+    if isinstance(value, float):
+        ok = math.isfinite(value) and value.is_integer() and value >= 1
+        return (int(value), None) if ok else (None, None)
     if not isinstance(value, str):
-        return None
-    text = value.strip().replace("**", "").strip().lower()
-    if not text:
-        return None
-    words = re.findall(r"[a-z]+", text)
-    if words and words[0] in CONFIDENCE_WORDS and text.startswith(words[0]):
-        # "High" or "High (strong evidence)"; not "high to medium".
-        if not any(w in CONFIDENCE_WORDS for w in words[1:]):
-            return CONFIDENCE_WORDS[words[0]]
-        return None
-    m = _CONFIDENCE_NUMBER.match(text)
-    if not m or _RANGE_AFTER.match(text[m.end():]):
-        return None
-    number = float(m.group(1))
-    if m.group(2):
-        number /= 100
-    return number if 0 <= number <= 1 else None
-
-
-_HORIZON_DAYS_TEXT = re.compile(r"^(\d+)(?:\.0+)?\s*(?:(?:calendar\s+)?days?)?$", re.I)
+        return None, None
+    text = _clean(value)
+    if m := _DAYS_TEXT.match(text):
+        days = int(m.group(1))
+        return (days, None) if days >= 1 else (None, None)
+    if m := _SESSIONS_TEXT.match(text):
+        sessions = int(m.group(1))
+        return (None, sessions) if sessions >= 1 else (None, None)
+    return None, None
 
 
 def parse_horizon_days(value: Any) -> int | None:
-    """A whole number of calendar days, 1 or more, else ``None``."""
-    if isinstance(value, bool):
-        return None
-    if isinstance(value, int):
-        return value if value >= 1 else None
-    if isinstance(value, float):
-        if math.isfinite(value) and value.is_integer() and value >= 1:
-            return int(value)
-        return None
-    if isinstance(value, str):
-        m = _HORIZON_DAYS_TEXT.match(value.strip().replace("**", "").strip())
-        if m:
-            days = int(m.group(1))
-            return days if days >= 1 else None
-    return None
+    return parse_horizon(value)[0]
 
 
 _TIME_HORIZON = re.compile(
-    r"(\d+(?:\.\d+)?)\s*(?:(?:-|–|—|to)\s*\d+(?:\.\d+)?\s*)?[- ]?\s*"
-    r"(?:(?:business|trading|calendar)\s+)?(day|week|month|quarter|year)s?\b",
-    re.I,
-)
+    r"^(\d+)(?:\s?(?:-|–|—|to)\s?(\d+))?\s?(day|week|month|quarter|year)s?$", re.I)
 
 
-def horizon_days_from_time_horizon(time_horizon: Any) -> int | None:
-    """Calendar days from a text horizon; a range uses its lower bound.
+def horizon_from_time_horizon(text: Any) -> tuple[int | None, int | None]:
+    """``(calendar_days, sessions)`` from a whole ``Time Horizon`` text; a range uses its lower bound."""
+    if not isinstance(text, str):
+        return None, None
+    cleaned = _clean(text)
+    if m := _TIME_HORIZON.match(cleaned):
+        low, high = int(m.group(1)), m.group(2)
+        if high is not None and int(high) <= low:
+            return None, None
+        days = low * _DAYS_PER_UNIT[m.group(3).lower()]
+        return (days, None) if days >= 1 else (None, None)
+    if m := _SESSIONS_TEXT.match(cleaned):
+        sessions = int(m.group(1))
+        return (None, sessions) if sessions >= 1 else (None, None)
+    return None, None
 
-    "3-6 months" gives 90, "2 weeks" 14, "1 year" 365.
-    """
-    if not isinstance(time_horizon, str):
+
+def sessions_to_days(trade_date, sessions: int) -> int | None:
+    """Calendar days from ``trade_date`` to its ``sessions``-th XNYS session after it."""
+    day = _as_date(trade_date)
+    target = us_sessions.nth_session_after(day, sessions) if day else None
+    return (target - day).days if target else None
+
+
+def _as_date(value) -> date | None:
+    if isinstance(value, date):
+        return value
+    try:
+        return date.fromisoformat(str(value))
+    except ValueError:
         return None
-    m = _TIME_HORIZON.search(time_horizon)
-    if not m:
+
+
+def review_date(trade_date, horizon_days) -> str | None:
+    day = _as_date(trade_date)
+    if day is None or not isinstance(horizon_days, int) or isinstance(horizon_days, bool):
         return None
-    days = round(float(m.group(1)) * _DAYS_PER_UNIT[m.group(2).lower()])
-    return days if days >= 1 else None
+    return (day + timedelta(days=horizon_days)).isoformat()
 
 
 def _clean_time_horizon(value: Any) -> str | None:
     if not isinstance(value, str):
         return None
-    text = value.strip()
-    if not text or text.lower() in {NOT_PROVIDED, "n/a", "na", "none", "null", "unknown", "-"}:
+    text = " ".join(value.split())
+    return text[:200] if has_content(text) else None
+
+
+def _raw_text(value: Any) -> str | None:
+    if value is None:
         return None
-    return text
+    if isinstance(value, float) and not math.isfinite(value):
+        return str(value)
+    return str(value)[:80]
 
 
 # ---------------------------------------------------------------------------
@@ -220,45 +231,43 @@ class DecisionFields(PortfolioDecision):
     """The Portfolio Manager's final decision with its numeric fields.
 
     Give the rating, the executive summary and the investment thesis. For a
-    Buy, Overweight, Underweight or Sell rating also give the current price,
-    a target price, a confidence and a horizon in days, all supported by the
-    analysts' evidence. Omit a field that the evidence does not support; never
-    invent a value to fill it.
+    Buy, Overweight, Underweight or Sell rating also give a target price, a
+    confidence and a horizon in days, all supported by the analysts' evidence.
+    Omit a field that the evidence does not support; never invent a value.
     """
 
     current_price: float | None = Field(
         default=None,
-        description=(
-            "The latest verified close that the market report states, as an "
-            "absolute number in the instrument's quote currency. Omit it if the "
-            "report does not state one."
-        ),
+        description="The latest close that the market report states, as 1 number in US dollars. Omit it if "
+                    "the report does not state one.",
     )
     price_target: float | None = Field(
         default=None,
-        description=(
-            "One positive absolute target price in the instrument's quote "
-            "currency, supported by the analysts' evidence (valuation or "
-            "technical objective). Never a percentage or a range. Never "
-            "substitute the current, entry or stop price. Omit it if the "
-            "evidence does not support a target."
-        ),
+        description="1 target price in US dollars, digits only (for example 123.45). No range, no "
+                    "alternatives, no percentage. A Buy or Overweight target lies above the latest close; an "
+                    "Underweight or Sell target lies below it. Never substitute the current, entry or stop "
+                    "price. Omit it if the evidence does not support a target.",
     )
     confidence: float | None = Field(
         default=None,
-        description=(
-            "Confidence in the decision as a number from 0 to 1. Below 0.4: weak "
-            "or thin evidence. 0.4 to 0.7: mixed evidence. Above 0.7: strong and "
-            "consistent evidence."
-        ),
+        description="Confidence in the decision as 1 number from 0 to 1. Below 0.4: weak or thin evidence. "
+                    "0.4 to 0.7: mixed evidence. Above 0.7: strong and consistent evidence.",
     )
     horizon_days: int | None = Field(
         default=None,
-        description=(
-            "The decision horizon as a whole number of calendar days, 1 or more "
-            "(for example 90 for about 3 months)."
-        ),
+        description="The decision horizon as 1 whole number of calendar days counted from the analysis date "
+                    "(for example 90 for about 3 months).",
     )
+
+    _raw: dict = PrivateAttr(default_factory=dict)
+
+    @model_validator(mode="wrap")
+    @classmethod
+    def _keep_raw(cls, data, handler):
+        instance = handler(data)
+        if isinstance(data, dict):
+            instance._raw = {k: data.get(k) for k in ("price_target", "confidence", "horizon_days")}
+        return instance
 
     # Same name as the parent's validator, so this stricter rule replaces it.
     @field_validator("price_target", "current_price", mode="before")
@@ -282,48 +291,175 @@ class DecisionFields(PortfolioDecision):
         return _clean_time_horizon(v)
 
 
-def _shown(value: Any) -> str:
-    return NOT_PROVIDED if value is None else str(value)
+def _raw_of(decision: Any) -> dict:
+    raw = getattr(decision, "_raw", None)
+    return raw if isinstance(raw, dict) else {}
+
+
+def _block_value(value: Any) -> str:
+    if value is None:
+        return NOT_PROVIDED
+    if isinstance(value, float):
+        return repr(value)
+    return " ".join(str(value).split())
+
+
+def render_block(values: dict) -> str:
+    """The field block: the heading and 1 line for each label."""
+    lines = [BLOCK_HEADING]
+    for label in BLOCK_LABELS:
+        lines.append(f"{label}: {_block_value(values.get(label))}")
+    return "\n".join(lines)
 
 
 def render_decision(decision: PortfolioDecision) -> str:
-    """``render_pm_decision`` plus the Current Price, Confidence and Horizon Days lines."""
-    parts = [render_pm_decision(decision)]
-    for label, name in (("Current Price", "current_price"),
-                        ("Confidence", "confidence"),
-                        ("Horizon Days", "horizon_days")):
-        parts.extend(["", f"**{label}**: {_shown(getattr(decision, name, None))}"])
-    return "\n".join(parts)
+    """``render_pm_decision`` followed by the field block."""
+    raw = _raw_of(decision)
+    horizon = getattr(decision, "horizon_days", None)
+    if not isinstance(horizon, int) or isinstance(horizon, bool):
+        horizon = None
+    if horizon is None and parse_horizon(raw.get("horizon_days"))[1] is not None:
+        horizon = _clean(str(raw["horizon_days"]))   # a session count, converted by decide
+    values = {
+        "Price Target": parse_price(getattr(decision, "price_target", None)),
+        "Confidence": parse_confidence(getattr(decision, "confidence", None)),
+        "Horizon Days": horizon,
+        "Time Horizon": _clean_time_horizon(getattr(decision, "time_horizon", None)),
+        "Current Price": parse_price(getattr(decision, "current_price", None)),
+    }
+    return f"{render_pm_decision(decision)}\n\n{render_block(values)}"
 
 
-def _with_derived_horizon(fields: dict) -> dict:
-    if fields["horizon_days"] is None:
-        fields["horizon_days"] = horizon_days_from_time_horizon(fields["time_horizon"])
-    return fields
+# ---------------------------------------------------------------------------
+# The field block (rule 5)
+# ---------------------------------------------------------------------------
+
+_HEADING = re.compile(r"^#{1,6}\s*Decision Fields$", re.I)
+_BLOCK_LINE = re.compile(r"^(?:[-*+]\s+)?(?:\*\*)?([A-Za-z ]+?)(?:\*\*)?\s*:\s*(?:\*\*)?(.*?)(?:\*\*)?$")
+
+
+def read_field_block(text: Any) -> tuple[str, dict]:
+    """``(status, {label: value})``; status is ``ok``, ``absent``, ``multiple`` or ``invalid``."""
+    if not isinstance(text, str):
+        return "absent", {}
+    lines = text.splitlines()
+    starts = [i for i, line in enumerate(lines) if _HEADING.match(line.strip())]
+    if not starts:
+        return "absent", {}
+    if len(starts) > 1:
+        return "multiple", {}
+    values: dict = {}
+    labels = {label.lower(): label for label in BLOCK_LABELS}
+    for line in lines[starts[0] + 1:]:
+        if not line.strip():
+            continue
+        m = _BLOCK_LINE.match(line.strip())
+        label = labels.get(m.group(1).strip().lower()) if m else None
+        if label is None or label in values:
+            return "invalid", {}
+        values[label] = m.group(2).strip()
+    return "ok", values
+
+
+# ---------------------------------------------------------------------------
+# Field dicts
+# ---------------------------------------------------------------------------
+
+MANAGER_KEYS = ("target_price", "confidence", "horizon_days", "time_horizon", "current_price",
+                "confidence_raw", "confidence_source", "horizon_raw", "horizon_days_source",
+                "horizon_sessions", "fields_block", "empty_fields")
+
+
+def _fields(target, confidence_raw, horizon_raw, time_horizon, current, block: str, empty=None) -> dict:
+    confidence, confidence_source = parse_confidence_detail(confidence_raw)
+    days, sessions = parse_horizon(horizon_raw)
+    source = "stated" if days is not None else ("converted_from_sessions" if sessions else None)
+    time_horizon = _clean_time_horizon(time_horizon)
+    if days is None and sessions is None:
+        days, sessions = horizon_from_time_horizon(time_horizon)
+        source = "derived_from_text" if days is not None else (
+            "converted_from_sessions" if sessions else None)
+    return {
+        "target_price": parse_price(target),
+        "confidence": confidence,
+        "horizon_days": days,
+        "time_horizon": time_horizon,
+        "current_price": parse_price(current),
+        "confidence_raw": _raw_text(confidence_raw),
+        "confidence_source": confidence_source,
+        "horizon_raw": _raw_text(horizon_raw),
+        "horizon_days_source": source,
+        "horizon_sessions": sessions,
+        "fields_block": block,
+        "empty_fields": list(empty or []),
+    }
 
 
 def fields_from_decision(decision: Any) -> dict:
-    """The numeric fields of a structured decision.
+    """The fields of a structured decision, from its typed values only.
 
     Uses ``getattr``: a plain ``PortfolioDecision`` (or a test double) has no
     ``confidence`` or ``horizon_days``, and those read as missing.
     """
-    return _with_derived_horizon({
-        "target_price": parse_price(getattr(decision, "price_target", None)),
-        "confidence": parse_confidence(getattr(decision, "confidence", None)),
-        "horizon_days": parse_horizon_days(getattr(decision, "horizon_days", None)),
-        "current_price": parse_price(getattr(decision, "current_price", None)),
-        "time_horizon": _clean_time_horizon(getattr(decision, "time_horizon", None)),
-    })
+    raw = _raw_of(decision)
+    confidence = raw.get("confidence", getattr(decision, "confidence", None))
+    horizon = raw.get("horizon_days", getattr(decision, "horizon_days", None))
+    typed_horizon = getattr(decision, "horizon_days", None)
+    if parse_horizon(horizon) == (None, None):
+        horizon = typed_horizon
+    empty = [name for name in ("executive_summary", "investment_thesis")
+             if not has_content(getattr(decision, name, None))]
+    return _fields(getattr(decision, "price_target", None), confidence, horizon,
+                   getattr(decision, "time_horizon", None), getattr(decision, "current_price", None),
+                   "ok", empty)
 
 
-def fields_from_text(text: str) -> dict:
-    """The numeric fields read from a decision's labelled lines."""
-    text = text if isinstance(text, str) else ""
-    return _with_derived_horizon({
-        "target_price": extract_price_target(text),
-        "confidence": parse_confidence(field(text, "Confidence")),
-        "horizon_days": parse_horizon_days(field(text, "Horizon Days")),
-        "current_price": parse_price(field(text, "Current Price")),
-        "time_horizon": _clean_time_horizon(field(text, "Time Horizon")),
-    })
+def fields_from_text(text: Any) -> dict:
+    """The fields of a decision text, read only from its field block."""
+    status, values = read_field_block(text)
+    if status != "ok":
+        return _fields(None, None, None, None, None, status)
+    return _fields(values.get("Price Target"), values.get("Confidence"), values.get("Horizon Days"),
+                   values.get("Time Horizon"), values.get("Current Price"), status)
+
+
+def resolve_horizon(fields: dict, trade_date) -> dict:
+    """Convert a session-count horizon with the trade date; the result is a new dict."""
+    fields = dict(fields)
+    sessions = fields.get("horizon_sessions")
+    if fields.get("horizon_days") is None and isinstance(sessions, int) and not isinstance(sessions, bool):
+        fields["horizon_days"] = sessions_to_days(trade_date, sessions) if sessions >= 1 else None
+        if fields["horizon_days"] is None:
+            fields["horizon_days_source"] = None
+    return fields
+
+
+def normalize_fields(stored: Any) -> dict:
+    """Pass every stored value through the parsers; a bad value becomes missing."""
+    stored = stored if isinstance(stored, dict) else {}
+    days, sessions = parse_horizon(stored.get("horizon_days"))
+    stored_sessions = stored.get("horizon_sessions")
+    if sessions is None and isinstance(stored_sessions, int) and not isinstance(stored_sessions, bool) \
+            and stored_sessions >= 1:
+        sessions = stored_sessions
+    source = stored.get("horizon_days_source")
+    block = stored.get("fields_block")
+    empty = stored.get("empty_fields")
+    return {
+        "target_price": parse_price(stored.get("target_price")),
+        "confidence": parse_confidence(stored.get("confidence")),
+        "horizon_days": days,
+        "time_horizon": _clean_time_horizon(stored.get("time_horizon")),
+        "current_price": parse_price(stored.get("current_price")),
+        "confidence_raw": _raw_text(stored.get("confidence_raw")) if isinstance(
+            stored.get("confidence_raw"), str) else None,
+        "confidence_source": stored.get("confidence_source") if stored.get("confidence_source") in (
+            "number", "percent", "label") else None,
+        "horizon_raw": _raw_text(stored.get("horizon_raw")) if isinstance(stored.get("horizon_raw"), str) else None,
+        "horizon_days_source": source if source in (
+            "stated", "derived_from_text", "converted_from_sessions") else None,
+        "horizon_sessions": sessions,
+        "fields_block": block if block in ("ok", "absent", "multiple", "invalid") else None,
+        "empty_fields": [e for e in empty if e in ("executive_summary", "investment_thesis")]
+        if isinstance(empty, list) else [],
+    }

@@ -5,7 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
-from tradingagents.decision.record import build_decision_record
+from tradingagents.decision.record import DecisionRecord, build_decision_record
 from tradingagents.decision.writer import write_decision_file
 
 
@@ -24,8 +24,12 @@ def run_and_write(
     portfolio=None,
     run_id: str | None = None,
     risk_profile: str | None = None,
-) -> tuple[dict, dict, Path]:
-    """Propagate, build the decision record and write it; return ``(final_state, record, path)``."""
+) -> tuple[dict, DecisionRecord, Path]:
+    """Propagate, build the record and write it; return ``(final_state, record, path)``.
+
+    A rejected record raises ``DecisionContractError``. An older file with the
+    same name is never the result of this run: match the ``run_id``.
+    """
     final_state, _ = graph.propagate(ticker, trade_date, asset_type=asset_type, portfolio=portfolio)
     record = build_decision_record(
         final_state, run_id=run_id, settings=graph.run_settings(), risk_profile=risk_profile)

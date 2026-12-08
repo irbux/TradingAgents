@@ -1,104 +1,402 @@
 """The decision record: one finished run as the decision contract states it.
 
-``build_decision_record`` maps a final state to the record; ``validate_record``
-checks the contract rules in pure Python. A run that cannot fill a required
-field gives a valid record with ``complete=false`` and the reasons, never an
-error and never a repaired decision.
+``complete=true`` in a buy or sell record means exactly: all required fields
+are present; the ticker is a supported-list entry on the trade date and on the
+observed session; this run's market analyst captured a price observation that
+passed ``check_observation``; the target is on the correct side of that
+observed price; and the bindings of ``check_producer_rules`` hold. It does not
+certify the official close, the share basis, the broker's instrument or
+freshness at use. Every record says so with ``official_close_checked=false``;
+trada-trader does the official check.
+
+``build_decision_record`` is pure (no network, no model call) and is the only
+code that makes a ``DecisionRecord``.
 """
 
 from __future__ import annotations
 
+import copy
 import math
 import re
+import types
 import uuid
 from datetime import UTC, datetime
 from typing import Any
 
-from tradingagents.agents.rating import RATING_REVIEW, run_rating
-from tradingagents.decision.fields import fields_from_text
+from tradingagents.agents.rating import RATING_REVIEW, RATINGS_5_TIER, parse_rating
+from tradingagents.dataflows import us_sessions
+from tradingagents.dataflows.price_observation import (
+    check_observation,
+    evidence_cutoff,
+    format_time,
+    parse_day,
+    parse_time,
+    reasons_for,
+)
+from tradingagents.dataflows.supported_securities import instrument_object, instrument_status
+from tradingagents.decision.fields import (
+    fields_from_text,
+    has_content,
+    normalize_fields,
+    resolve_horizon,
+    review_date,
+)
 
 SCHEMA_VERSION = "1.0"
-
 ACTIONS = ("buy", "sell", "hold")
 TICKER_PATTERN = re.compile(r"^[A-Z][A-Z0-9.\-]{0,9}$")
+MIN_NARRATIVE_WORDS = 20
 
-# The map v0.7.1 already uses (backtest ``_DIRECTION`` and the trader prompt).
-ACTION_BY_RATING = {
-    "Buy": "buy",
-    "Overweight": "buy",
-    "Hold": "hold",
-    "Underweight": "sell",
-    "Sell": "sell",
-}
+ACTION_BY_RATING = {"Buy": "buy", "Overweight": "buy", "Hold": "hold", "Underweight": "sell", "Sell": "sell"}
 
-# Analyst keys as ``run_settings()["analysts"]`` lists them -> (record name, state key).
-_ANALYST_REPORTS = {
+EMPTY_REPORT_NAMES = ("market", "sentiment", "news", "fundamentals", "investment_plan",
+                      "trader_investment_plan", "final_trade_decision")
+REASON_ORDER = (
+    "no_rating", "instrument_identity_unproven", "instrument_not_supported", "evidence_reference_mismatch",
+    "price_basis_unproven", "missing_target_price", "missing_confidence", "missing_horizon_days",
+    "target_inconsistent_with_action", *(f"empty_report:{n}" for n in EMPTY_REPORT_NAMES),
+    "analyst_selection_unknown",
+)
+_TARGET_BLOCKERS = ("target_inconsistent_with_action", "missing_target_price", "evidence_reference_mismatch",
+                    "price_basis_unproven", "instrument_not_supported", "instrument_identity_unproven")
+_NUMERIC = ("target_price", "confidence", "horizon_days")
+_CORRECTION_ERRORS = ("no_structured_answer", "call_failed", "empty_response", "unusable_answer")
+
+# Analyst keys -> (record name, state key).
+ANALYST_REPORTS = {
     "market": ("market", "market_report"),
     "social": ("sentiment", "sentiment_report"),
     "news": ("news", "news_report"),
     "fundamentals": ("fundamentals", "fundamentals_report"),
 }
-_PLAN_KEYS = ("investment_plan", "trader_investment_plan", "final_trade_decision")
-_REQUIRED = ("schema_version", "run_id", "as_of", "ticker", "action", "complete")
-_NUMERIC = ("target_price", "confidence", "horizon_days")
 
 
 class DecisionContractError(ValueError):
-    """A decision record breaks the decision contract; no file is written."""
+    """A decision record breaks the decision contract or a producer rule; no file is written."""
 
 
-def action_for(rating: str) -> str:
-    """The contract action for a 5-tier rating; ``REVIEW`` and unknown values hold."""
-    return ACTION_BY_RATING.get(rating, "hold")
+_BUILDER = object()
 
 
-def target_is_consistent(action: str, target: float, reference: float) -> bool:
-    """A buy target lies above the reference close, a sell target below it (strict)."""
+class DecisionRecord:
+    """An immutable record that ``build_decision_record`` made from a final state.
+
+    It cannot be made through its public interface. ``as_dict()`` gives a deep
+    copy; changing the copy does not change the record.
+    """
+
+    __slots__ = ("_data",)
+
+    def __init__(self, *args, **kwargs):
+        raise TypeError("a DecisionRecord is made only by build_decision_record")
+
+    @classmethod
+    def _make(cls, data: dict, token) -> DecisionRecord:
+        if token is not _BUILDER:
+            raise TypeError("a DecisionRecord is made only by build_decision_record")
+        record = object.__new__(cls)
+        object.__setattr__(record, "_data", types.MappingProxyType(copy.deepcopy(data)))
+        return record
+
+    def __setattr__(self, name, value):
+        raise AttributeError("a DecisionRecord cannot be changed")
+
+    def __delattr__(self, name):
+        raise AttributeError("a DecisionRecord cannot be changed")
+
+    def as_dict(self) -> dict:
+        return copy.deepcopy(dict(self._data))
+
+    def __getitem__(self, key):
+        return copy.deepcopy(self._data[key])
+
+    def __contains__(self, key) -> bool:
+        return key in self._data
+
+    def get(self, key, default=None):
+        return copy.deepcopy(self._data.get(key, default))
+
+    def __repr__(self) -> str:
+        return f"DecisionRecord(ticker={self._data.get('ticker')!r}, complete={self._data.get('complete')!r})"
+
+
+def action_for(rating: Any) -> str:
+    """The contract action for a 5-tier rating; anything else holds."""
+    return ACTION_BY_RATING.get(rating, "hold") if isinstance(rating, str) else "hold"
+
+
+def target_is_consistent(action: str, target: float, price: float) -> bool:
+    """Strict: a buy target above the price, a sell target below it."""
     if action == "buy":
-        return target > reference
+        return target > price
     if action == "sell":
-        return target < reference
+        return target < price
     return True
 
 
-def correctable_defects(action: str, fields: dict, reference: float | None) -> list[str]:
-    """Defects of a buy or sell that a new answer from the model can fix."""
-    if action not in ("buy", "sell"):
-        return []
-    defects = [f"missing_{name}" for name in _NUMERIC if fields.get(name) is None]
-    target = fields.get("target_price")
-    if target is not None and reference is not None and not target_is_consistent(action, target, reference):
-        defects.append("target_inconsistent_with_action")
-    return defects
+# ---------------------------------------------------------------------------
+# Settings allowlist (section 6.7 step 2)
+# ---------------------------------------------------------------------------
+
+ALLOWED_SETTINGS = ("version", "llm_provider", "deep_think_provider", "deep_think_llm", "quick_think_provider",
+                    "quick_think_llm", "analysts", "max_debate_rounds", "max_risk_discuss_rounds",
+                    "output_language", "data_vendors", "tool_vendors")
+_VERSION = re.compile(r"^[0-9A-Za-z.+-]{1,32}$")
+_PROVIDER = re.compile(r"^[a-z0-9_-]{1,32}$")
+_LANGUAGE = re.compile(r"^[A-Za-z][A-Za-z ()-]{0,31}$")
+_MODEL_PART = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+_MODEL_LAST = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*(?::[A-Za-z0-9][A-Za-z0-9._-]*)?$")
 
 
-def _format_time(moment: datetime) -> str:
-    return moment.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+def _router():
+    from tradingagents.dataflows import router
+
+    return router
 
 
-def _as_of(trade_date: str | None, now: datetime) -> str:
-    """The end of the trade date in UTC, but not later than ``now``."""
-    if trade_date:
-        try:
-            end = datetime.strptime(str(trade_date), "%Y-%m-%d").replace(
-                hour=23, minute=59, second=59, tzinfo=UTC)
-            return _format_time(min(end, now))
-        except ValueError:
-            pass
-    return _format_time(now)
+def known_vendors() -> set[str]:
+    return {v for vendors in _router().VENDOR_METHODS.values() for v in vendors} | {"default"}
 
 
-def _drop_empty(value: Any) -> Any:
-    """Drop ``None`` values at every depth: the contract has no nullable field."""
+def known_categories() -> set[str]:
+    return set(_router().TOOLS_CATEGORIES)
+
+
+def known_methods() -> set[str]:
+    return set(_router().VENDOR_METHODS)
+
+
+def model_name_ok(value: Any) -> bool:
+    if not isinstance(value, str) or not value or len(value) > 80 or "@" in value or ".." in value:
+        return False
+    if any(c.isspace() for c in value):
+        return False
+    parts = value.split("/")
+    if len(parts) > 3:
+        return False
+    return all(_MODEL_PART.match(p) for p in parts[:-1]) and bool(_MODEL_LAST.match(parts[-1]))
+
+
+def _int_ok(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and 0 <= value <= 99
+
+
+def _analysts_ok(value: Any) -> bool:
+    return (isinstance(value, list) and len(set(value)) == len(value)
+            and all(isinstance(v, str) and v in ANALYST_REPORTS for v in value))
+
+
+def _vendor_value_ok(value: Any) -> bool:
+    if not isinstance(value, str):
+        return False
+    names = [v.strip() for v in value.split(",")]
+    return bool(names) and all(names) and all(n in known_vendors() for n in names)
+
+
+_SCALAR_GRAMMAR = {
+    "version": lambda v: isinstance(v, str) and bool(_VERSION.match(v)),
+    "llm_provider": lambda v: isinstance(v, str) and bool(_PROVIDER.match(v)),
+    "deep_think_provider": lambda v: isinstance(v, str) and bool(_PROVIDER.match(v)),
+    "quick_think_provider": lambda v: isinstance(v, str) and bool(_PROVIDER.match(v)),
+    "deep_think_llm": model_name_ok,
+    "quick_think_llm": model_name_ok,
+    "analysts": _analysts_ok,
+    "max_debate_rounds": _int_ok,
+    "max_risk_discuss_rounds": _int_ok,
+    "output_language": lambda v: isinstance(v, str) and bool(_LANGUAGE.match(v)),
+}
+
+
+def _clean_map(value: Any, keys: set[str], name: str, dropped: list[str]) -> dict | None:
+    if not isinstance(value, dict):
+        if value is not None:
+            dropped.append(name)
+        return None
+    kept = {}
+    for key, vendors in value.items():
+        if isinstance(key, str) and key in keys and _vendor_value_ok(vendors):
+            kept[key] = vendors
+        else:
+            dropped.append(f"{name}.{key}" if isinstance(key, str) and len(key) <= 64 else name)
+    return kept
+
+
+def allowlisted_settings(argument: Any, saved: Any) -> tuple[dict, list[str], list[str], bool]:
+    """``(settings, dropped, required_analysts, selection_unknown)``.
+
+    Each key comes from the argument when its value passes the grammar, else
+    from the saved ``run_settings``. The required analysts are the union of
+    both valid selections.
+    """
+    argument = argument if isinstance(argument, dict) else {}
+    saved = saved if isinstance(saved, dict) else {}
+    dropped: list[str] = []
+    settings: dict = {}
+    for key in ALLOWED_SETTINGS:
+        if key in ("data_vendors", "tool_vendors"):
+            keys = known_categories() if key == "data_vendors" else known_methods()
+            for source in (argument, saved):
+                if key in source:
+                    cleaned = _clean_map(source[key], keys, key, dropped)
+                    if cleaned is not None:
+                        settings[key] = cleaned
+                        break
+            continue
+        if key == "analysts":
+            continue
+        grammar = _SCALAR_GRAMMAR[key]
+        for source in (argument, saved):
+            if key in source and source[key] is not None:
+                if grammar(source[key]):
+                    settings[key] = source[key]
+                    break
+                dropped.append(key)
+    selections = [s["analysts"] for s in (argument, saved) if "analysts" in s]
+    valid = [s for s in selections if _analysts_ok(s)]
+    unknown = not valid or len(valid) != len(selections)
+    if len(valid) != len(selections):
+        dropped.append("analysts")
+    required = [k for k in ANALYST_REPORTS if any(k in s for s in valid)]
+    if valid:
+        settings["analysts"] = required
+    return settings, sorted(set(dropped)), required, unknown
+
+
+# ---------------------------------------------------------------------------
+# Content checks (section 6.8)
+# ---------------------------------------------------------------------------
+
+_KNOWN_LABELS = ("Rating", "Executive Summary", "Investment Thesis", "Price Target", "Time Horizon",
+                 "Current Price", "Confidence", "Horizon Days", "Recommendation", "Rationale",
+                 "Strategic Actions", "Action", "Reasoning", "Entry Price", "Stop Loss", "Position Sizing")
+_LABEL_START = re.compile(
+    r"^[ \t]*(?:[-*+][ \t]+)?(?:\*\*)?(" + "|".join(re.escape(x) for x in _KNOWN_LABELS)
+    + r")(?:\*\*)?[ \t]*:(?:\*\*)?", re.I | re.M)
+_STOP = re.compile(r"^[ \t]*(?:#{1,6}\s*Decision Fields\s*$|FINAL TRANSACTION PROPOSAL)", re.I | re.M)
+_MACHINE_LINE = re.compile(
+    r"^[ \t]*(?:[-*+][ \t]+)?[*_]*(?:(?:final|our|overall|my)\s+)?(?:rating|price target|confidence|horizon days|"
+    r"time horizon|current price)\b|^[ \t]*.*FINAL TRANSACTION PROPOSAL|^[ \t]*#|^[ \t]*(?:-{3,}|\*{3,}|_{3,})[ \t]*$",
+    re.I)
+
+
+def label_values(text: str) -> dict:
+    """``{label: value}`` of the known labelled lines; a value ends at the next label or the field block."""
+    if not isinstance(text, str):
+        return {}
+    stops = sorted([m.start() for m in _STOP.finditer(text)] + [len(text)])
+    matches = list(_LABEL_START.finditer(text))
+    values: dict = {}
+    for i, m in enumerate(matches):
+        end = matches[i + 1].start() if i + 1 < len(matches) else len(text)
+        end = min([end] + [s for s in stops if s >= m.end()])
+        label = next(x for x in _KNOWN_LABELS if x.lower() == m.group(1).lower())
+        values.setdefault(label, text[m.end():end].strip())
+    return values
+
+
+def narrative_words(text: Any) -> int:
+    """Words with a letter, after every machine line and the field block are removed."""
+    if not isinstance(text, str):
+        return 0
+    stop = _STOP.search(text)
+    lines = []
+    for line in (text[:stop.start()] if stop and "Decision Fields" in stop.group(0) else text).splitlines():
+        if _MACHINE_LINE.match(line):
+            continue
+        lines.append(line)
+    return sum(1 for word in " ".join(lines).split() if any(c.isalpha() for c in word))
+
+
+def _narrative_ok(text: Any) -> bool:
+    return narrative_words(text) >= MIN_NARRATIVE_WORDS
+
+
+def _plan_ok(text: Any, marker: str, required: tuple[str, ...]) -> bool:
+    if not isinstance(text, str):
+        return False
+    if re.search(rf"^\*\*{marker}\*\*:", text, re.M):
+        values = label_values(text)
+        return all(has_content(values.get(label)) for label in required)
+    return _narrative_ok(text)
+
+
+def _sentiment_ok(text: Any) -> bool:
+    if not isinstance(text, str):
+        return False
+    body = [line for line in text.splitlines()
+            if not re.match(r"^\s*\**(Overall Sentiment|Confidence):", line, re.I)]
+    return has_content("\n".join(body))
+
+
+def _decision_ok(text: Any, fields_source: str | None, empty_fields: list) -> bool:
+    if not has_content(text):
+        return False
+    if fields_source == "structured":
+        return not empty_fields
+    values = label_values(text)
+    if "Executive Summary" in values or "Investment Thesis" in values:
+        return has_content(values.get("Executive Summary")) and has_content(values.get("Investment Thesis"))
+    return _narrative_ok(text)
+
+
+def empty_reports(state: dict, required_analysts: list[str], fields_source, empty_fields) -> list[str]:
+    reasons = []
+    for key in ("market", "social", "news", "fundamentals"):
+        if key not in required_analysts:
+            continue
+        name, state_key = ANALYST_REPORTS[key]
+        ok = _sentiment_ok(state.get(state_key)) if key == "social" else has_content(state.get(state_key))
+        if not ok:
+            reasons.append(f"empty_report:{name}")
+    if not _plan_ok(state.get("investment_plan"), "Rationale", ("Rationale", "Strategic Actions")):
+        reasons.append("empty_report:investment_plan")
+    if not _plan_ok(state.get("trader_investment_plan"), "Reasoning", ("Reasoning",)):
+        reasons.append("empty_report:trader_investment_plan")
+    if not _decision_ok(state.get("final_trade_decision"), fields_source, empty_fields):
+        reasons.append("empty_report:final_trade_decision")
+    return reasons
+
+
+# ---------------------------------------------------------------------------
+# Builder
+# ---------------------------------------------------------------------------
+
+
+def _drop_none(value: Any) -> Any:
+    """Remove every missing value at every depth: ``None``, NaN and infinity."""
     if isinstance(value, dict):
-        return {k: _drop_empty(v) for k, v in value.items() if v is not None}
+        cleaned = {k: _drop_none(v) for k, v in value.items()}
+        return {k: v for k, v in cleaned.items() if v is not None}
     if isinstance(value, (list, tuple)):
-        return [_drop_empty(v) for v in value if v is not None]
+        return [v for v in (_drop_none(v) for v in value) if v is not None]
+    if isinstance(value, float) and not math.isfinite(value):
+        return None
     return value
 
 
-def _blank(value: Any) -> bool:
-    return not isinstance(value, str) or not value.strip()
+def _ordered(reasons: list[str]) -> list[str]:
+    unique = list(dict.fromkeys(reasons))
+    return sorted(unique, key=lambda r: REASON_ORDER.index(r) if r in REASON_ORDER else len(REASON_ORDER))
+
+
+def _stored_meta(stored: dict) -> dict:
+    def text(key, allowed=None, limit=80):
+        value = stored.get(key)
+        if not isinstance(value, str) or (allowed and value not in allowed):
+            return None
+        return value[:limit]
+    violations = stored.get("observation_violations")
+    return {
+        "source": text("source", ("structured", "free_text")),
+        "retried": stored.get("retried") if isinstance(stored.get("retried"), bool) else None,
+        "correction_error": text("correction_error", _CORRECTION_ERRORS),
+        "correction_error_type": text("correction_error_type"),
+        "decided_at": stored.get("decided_at") if parse_time(stored.get("decided_at")) else None,
+        "evidence_cutoff": stored.get("evidence_cutoff") if parse_time(stored.get("evidence_cutoff")) else None,
+        "observation_capture_id": text("observation_capture_id", limit=64),
+        "observation_violations": [v for v in violations if isinstance(v, str)][:20]
+        if isinstance(violations, list) else None,
+    }
 
 
 def build_decision_record(
@@ -108,131 +406,192 @@ def build_decision_record(
     settings: dict | None = None,
     risk_profile: str | None = None,
     now: datetime | None = None,
-) -> dict:
-    """Map a finished run's state to a decision record.
+) -> DecisionRecord:
+    """Map a finished run's state to a ``DecisionRecord``.
 
-    Raises ``DecisionContractError`` only when the ticker does not match the
-    contract pattern. Every other defect gives ``complete=false``.
+    Raises ``DecisionContractError`` only for a ticker outside the contract
+    pattern or a trade date that is not a canonical calendar date. Every other
+    defect gives ``complete=false``.
     """
-    now = (now or datetime.now(UTC)).astimezone(UTC)
-    ticker = str(final_state.get("company_of_interest") or "").strip().upper()
+    state = copy.deepcopy(final_state) if isinstance(final_state, dict) else {}
+    now = (now or us_sessions.utcnow()).astimezone(UTC)
+    ticker = str(state.get("company_of_interest") or "").strip().upper()
     if not TICKER_PATTERN.match(ticker):
         raise DecisionContractError(
             f"ticker {ticker!r} does not match the decision contract pattern {TICKER_PATTERN.pattern}")
+    trade_date = state.get("trade_date")
+    trade_day = parse_day(trade_date)
+    if trade_day is None:
+        raise DecisionContractError("trade_date must be a canonical YYYY-MM-DD calendar date")
+    asset_type = state.get("asset_type", "stock")
+    text = state.get("final_trade_decision") if isinstance(state.get("final_trade_decision"), str) else ""
 
-    trade_date = final_state.get("trade_date")
-    decision_text = final_state.get("final_trade_decision") or ""
-    rating = run_rating(final_state)
+    # 2. Settings.
+    clean_settings, dropped, required_analysts, selection_unknown = allowlisted_settings(
+        settings, state.get("run_settings"))
+
+    # 3. Rating.
+    if "final_rating" in state:
+        stored_rating = state["final_rating"]
+        rating = stored_rating if stored_rating in RATINGS_5_TIER else RATING_REVIEW
+    else:
+        stored_rating = None
+        rating = parse_rating(text)
     action = action_for(rating)
 
-    stored = final_state.get("decision_fields")
+    # 1 and 4. Fields: normalized; the 3 numbers always as the decision text's block states them.
+    stored = state.get("decision_fields")
     if isinstance(stored, dict) and stored:
-        fields = dict(stored)
+        fields, meta = normalize_fields(stored), _stored_meta(stored)
     else:
-        # A state from an old state log or checkpoint: read the decision text.
-        fields = {**fields_from_text(decision_text), "source": "decision_text", "retried": False}
+        fields = fields_from_text(text)
+        meta = _stored_meta({})
+        meta["source"] = "decision_text"
+    fields = resolve_horizon(fields, trade_day)
+    block = resolve_horizon(fields_from_text(text), trade_day)
+    differs = [n for n in _NUMERIC if fields[n] != block[n]]
+    for name in (*_NUMERIC, "horizon_days_source"):
+        fields[name] = block[name]
+    if meta["source"] != "structured":
+        fields["fields_block"] = block["fields_block"]
 
-    reference = fields.get("reference_price")
-    reference_source = "verified_close" if reference is not None else None
-    if reference is None and fields.get("current_price") is not None:
-        reference, reference_source = fields["current_price"], "model_current_price"
+    # 6. Cutoff.
+    decided_at = parse_time(meta["decided_at"])
+    stored_cutoff = parse_time(meta["evidence_cutoff"])
+    expected = evidence_cutoff(trade_day, decided_at) if decided_at else None
+    if expected is not None and stored_cutoff == expected and decided_at <= now:
+        as_of, cutoff_source = stored_cutoff, "decision"
+    else:
+        as_of, cutoff_source = evidence_cutoff(trade_day, now), "derived"
 
-    reasons: list[str] = []
-    if rating == RATING_REVIEW:
-        reasons.append("no_rating")
-    target = fields.get("target_price")
-    rejected_target = None
+    # 7. Instrument.
+    instrument = instrument_object(ticker, asset_type, trade_day)
+    status, _ = instrument_status(ticker, asset_type, trade_day)
+
+    # 8. Observation.
+    observation = state.get("price_observation")
+    codes = check_observation(observation, ticker=ticker, trade_date=trade_date, as_of=as_of,
+                              decided_at=decided_at, generated_at=now)
     if action in ("buy", "sell"):
-        reasons += [f"missing_{name}" for name in _NUMERIC if fields.get(name) is None]
-        if reference is None:
-            reasons.append("no_reference_price")
-        elif target is not None and not target_is_consistent(action, target, reference):
+        if not codes and meta["observation_capture_id"] != observation.get("capture_id"):
+            codes.append("capture_id_differs")
+        if cutoff_source == "derived":
+            codes.append("cutoff_derived")
+        if differs:
+            codes.append("fields_differ")
+        if parse_rating(text) != rating:
+            codes.append("rating_text_differs")
+    valid = not codes
+
+    # 9. Reasons and target.
+    reasons: list[str] = []
+    if rating not in RATINGS_5_TIER:
+        reasons.append("no_rating")
+    if status in ("alias_conflict", "asset_type_not_stock"):
+        reasons.append("instrument_identity_unproven")
+    target = fields["target_price"]
+    if action in ("buy", "sell"):
+        if status == "not_supported":
+            reasons.append("instrument_not_supported")
+        reasons += reasons_for(codes)
+        reasons += [f"missing_{name}" for name in _NUMERIC if fields[name] is None]
+        if valid and target is not None and not target_is_consistent(action, target, observation["price"]):
             reasons.append("target_inconsistent_with_action")
-            rejected_target, target = target, None
+    reasons += empty_reports(state, required_analysts, meta["source"], fields["empty_fields"])
+    if selection_unknown:
+        reasons.append("analyst_selection_unknown")
+    reasons = _ordered(reasons)
 
-    selected = (settings or {}).get("analysts") or []
-    for key in selected:
-        name, state_key = _ANALYST_REPORTS.get(key, (None, None))
-        if state_key and _blank(final_state.get(state_key)):
-            reasons.append(f"empty_report:{name}")
-    reasons += [f"empty_report:{key}" for key in _PLAN_KEYS if _blank(final_state.get(key))]
-
-    analyst_reports = {
-        name: final_state[state_key]
-        for name, state_key in _ANALYST_REPORTS.values()
-        if not _blank(final_state.get(state_key))
-    }
+    published = (action in ("buy", "sell") and valid and target is not None
+                 and not any(r in reasons for r in _TARGET_BLOCKERS))
+    analyst_reports = {name: state[key] for name, key in ANALYST_REPORTS.values()
+                       if isinstance(state.get(key), str) and has_content(state[key])}
 
     record = {
         "schema_version": SCHEMA_VERSION,
         "run_id": run_id or uuid.uuid4().hex,
-        "as_of": _as_of(trade_date, now),
+        "as_of": format_time(as_of),
         "ticker": ticker,
         "action": action,
-        "target_price": target,
-        "confidence": fields.get("confidence"),
-        "horizon_days": fields.get("horizon_days"),
+        "target_price": target if published else None,
+        "confidence": fields["confidence"],
+        "horizon_days": fields["horizon_days"],
         "complete": not reasons,
-        "risk_profile": risk_profile,
+        "risk_profile": risk_profile if isinstance(risk_profile, str) else None,
         "analyst_reports": analyst_reports,
-        # Extra properties: the contract allows them; the trader must not depend on them.
+        "official_close_checked": False,
+        "trade_date": trade_day.isoformat(),
+        "evidence_cutoff": format_time(as_of),
+        "evidence_cutoff_source": cutoff_source,
+        "decided_at": format_time(decided_at) if decided_at else None,
+        "generated_at": format_time(now),
         "rating": rating,
-        "trade_date": trade_date,
-        "generated_at": _format_time(now),
-        "current_price": fields.get("reference_price") or fields.get("current_price"),
-        "time_horizon": fields.get("time_horizon"),
         "incomplete_reasons": reasons,
+        "instrument": instrument,
+        "price_observation": copy.deepcopy(observation) if valid else None,
+        "time_horizon": fields["time_horizon"],
+        "horizon_review_date": review_date(trade_day, fields["horizon_days"]),
+        "decision_text": text,
+        "settings": clean_settings,
         "diagnostics": {
-            "source": fields.get("source"),
-            "retried": fields.get("retried"),
-            "reference_price": reference,
-            "reference_price_date": fields.get("reference_price_date") if reference_source == "verified_close" else None,
-            "reference_price_source": reference_source,
-            "model_current_price": fields.get("current_price"),
-            "rejected_target_price": rejected_target,
+            "source": meta["source"],
+            "retried": meta["retried"],
+            "correction_error": meta["correction_error"],
+            "correction_error_type": meta["correction_error_type"],
+            "price_observation": copy.deepcopy(observation) if isinstance(observation, dict) and not valid
+            else None,
+            "observation_violations": codes or None,
+            "model_current_price": fields["current_price"],
+            "unverified_target_price": None if published else target,
+            "fields_block": fields["fields_block"],
+            "confidence_raw": fields["confidence_raw"],
+            "confidence_source": fields["confidence_source"],
+            "horizon_raw": fields["horizon_raw"],
+            "horizon_days_source": fields["horizon_days_source"],
+            "stored_rating": str(stored_rating)[:40] if stored_rating is not None else None,
+            "dropped_settings": dropped or None,
         },
-        "decision_text": decision_text,
-        "settings": settings,
     }
-    return _drop_empty(record)
+    record = _drop_none(record)
+    validate_record(record)
+    check_producer_rules(record)
+    return DecisionRecord._make(record, _BUILDER)
 
 
-def _finite(value: Any) -> bool:
-    if isinstance(value, float):
-        return math.isfinite(value)
-    if isinstance(value, dict):
-        return all(_finite(v) for v in value.values())
-    if isinstance(value, (list, tuple)):
-        return all(_finite(v) for v in value)
-    return True
+# ---------------------------------------------------------------------------
+# Contract check and producer rules
+# ---------------------------------------------------------------------------
+
+_REQUIRED = ("schema_version", "run_id", "as_of", "ticker", "action", "complete")
 
 
 def _is_number(value: Any) -> bool:
     return isinstance(value, (int, float)) and not isinstance(value, bool)
 
 
-def _rfc3339(value: Any) -> bool:
-    if not isinstance(value, str) or not re.match(
-            r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$", value):
+def _clean_values(value: Any) -> bool:
+    if value is None:
         return False
-    try:
-        datetime.fromisoformat(value.replace("Z", "+00:00"))
-    except ValueError:
-        return False
+    if isinstance(value, float):
+        return math.isfinite(value)
+    if isinstance(value, dict):
+        return all(_clean_values(v) for v in value.values())
+    if isinstance(value, (list, tuple)):
+        return all(_clean_values(v) for v in value)
     return True
 
 
-def validate_record(record: dict) -> None:
-    """Check a record against the decision contract; raise ``DecisionContractError`` on a defect."""
+def validate_record(record: Any) -> None:
+    """Check the decision contract in pure Python; raise ``DecisionContractError`` on a defect."""
     if not isinstance(record, dict):
         raise DecisionContractError("a decision record must be an object")
-    defects = [f"missing required field {key!r}" for key in _REQUIRED if key not in record]
     get = record.get
+    defects = [f"missing required field {key!r}" for key in _REQUIRED if key not in record]
     if "schema_version" in record and get("schema_version") != SCHEMA_VERSION:
         defects.append(f"schema_version must be {SCHEMA_VERSION!r}")
     if "run_id" in record and not (isinstance(get("run_id"), str) and len(get("run_id")) >= 8):
         defects.append("run_id must be a string of 8 or more characters")
-    if "as_of" in record and not _rfc3339(get("as_of")):
+    if "as_of" in record and parse_time(get("as_of")) is None:
         defects.append("as_of must be an RFC 3339 date-time")
     if "ticker" in record and not (isinstance(get("ticker"), str) and TICKER_PATTERN.match(get("ticker"))):
         defects.append(f"ticker must match {TICKER_PATTERN.pattern}")
@@ -254,7 +613,96 @@ def validate_record(record: dict) -> None:
         defects.append("analyst_reports must be an object")
     if get("complete") is True and get("action") in ("buy", "sell"):
         defects += [f"a complete {get('action')} needs {key!r}" for key in _NUMERIC if key not in record]
-    if not _finite(record):
-        defects.append("the record holds NaN or infinity")
+    if "trade_date" in record and parse_day(get("trade_date")) is None:
+        defects.append("trade_date must be a canonical YYYY-MM-DD date")
+    if not _clean_values(record):
+        defects.append("the record holds null, NaN or infinity")
+    if defects:
+        raise DecisionContractError("; ".join(defects))
+
+
+def check_producer_rules(data: Any) -> None:
+    """The producer's bindings, computed again; raise ``DecisionContractError`` when one fails."""
+    if not isinstance(data, dict):
+        raise DecisionContractError("a decision record must be an object")
+    get = data.get
+    defects: list[str] = []
+    reasons = get("incomplete_reasons")
+    action, rating, text = get("action"), get("rating"), get("decision_text", "")
+    trade_day = parse_day(get("trade_date"))
+
+    # 1. Reasons.
+    if not isinstance(reasons, list) or any(r not in REASON_ORDER for r in reasons):
+        defects.append("incomplete_reasons must list known reason names")
+        reasons = reasons if isinstance(reasons, list) else []
+    if get("complete") is not (not reasons):
+        defects.append("complete must be true exactly when incomplete_reasons is empty")
+
+    # 2. Instrument.
+    instrument = get("instrument")
+    if not isinstance(instrument, dict) or trade_day is None:
+        defects.append("instrument and trade_date are required")
+    elif instrument != instrument_object(get("ticker"), instrument.get("asset_type"), trade_day):
+        defects.append("instrument differs from the supported list")
+
+    # 3. Rating and action.
+    if action != action_for(rating):
+        defects.append("action is not the map value of rating")
+    if get("complete") is True and (rating not in RATINGS_5_TIER or parse_rating(text) != rating):
+        defects.append("a complete record needs its rating in decision_text")
+    if "target_price" in data and parse_rating(text) != rating:
+        defects.append("a record with a target needs its rating in decision_text")
+
+    # 4. Manager fields, from the field block of decision_text.
+    block = resolve_horizon(fields_from_text(text), trade_day) if trade_day else None
+    if block is not None:
+        if block["fields_block"] != "ok" and any(k in data for k in (*_NUMERIC, "horizon_review_date")):
+            defects.append("a record without a valid field block cannot have the numeric fields")
+        for key in ("confidence", "horizon_days"):
+            if get(key) != block[key]:
+                defects.append(f"{key} differs from the field block")
+        if get("horizon_review_date") != review_date(trade_day, block["horizon_days"]):
+            defects.append("horizon_review_date differs from the field block")
+        if "target_price" in data and get("target_price") != block["target_price"]:
+            defects.append("target_price differs from the field block")
+
+    # 5. Observation.
+    observation = get("price_observation")
+    if observation is not None:
+        codes = check_observation(observation, ticker=get("ticker"), trade_date=get("trade_date"),
+                                  as_of=get("as_of"), decided_at=get("decided_at"),
+                                  generated_at=get("generated_at"))
+        if codes:
+            defects.append(f"price_observation fails the observation rule ({', '.join(codes)})")
+        if parse_time(get("evidence_cutoff")) is None or parse_time(get("evidence_cutoff")) != parse_time(
+                get("as_of")) or get("evidence_cutoff_source") != "decision":
+            defects.append("a record with an observation needs a verified cutoff equal to as_of")
+
+    # 6. Target.
+    if "target_price" in data:
+        target = get("target_price")
+        if action not in ("buy", "sell") or not isinstance(observation, dict):
+            defects.append("a target needs a buy or sell and a price observation")
+        elif not (_is_number(observation.get("price")) and _is_number(target)
+                  and target_is_consistent(action, target, observation["price"])):
+            defects.append("target_price is on the wrong side of the observed price")
+        if any(r in reasons for r in _TARGET_BLOCKERS):
+            defects.append("a target cannot be published with these incomplete reasons")
+
+    # 7. Complete buy or sell.
+    if get("complete") is True and action in ("buy", "sell"):
+        if any(k not in data for k in (*_NUMERIC, "price_observation")):
+            defects.append("a complete buy or sell needs target, confidence, horizon and observation")
+        if not isinstance(instrument, dict) or instrument.get("identity") != "listed":
+            defects.append("a complete buy or sell needs a listed instrument")
+
+    # 8. Hold.
+    if action == "hold" and "target_price" in data:
+        defects.append("a hold cannot have a target_price")
+
+    # 9. Official close.
+    if get("official_close_checked") is not False:
+        defects.append("official_close_checked must be present and false")
+
     if defects:
         raise DecisionContractError("; ".join(defects))

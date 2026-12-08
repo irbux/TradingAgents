@@ -4,6 +4,7 @@ import os
 import pandas as pd
 import yfinance as yf
 
+from tradingagents.dataflows import acquisition
 from tradingagents.dataflows.config import get_config
 from tradingagents.dataflows.errors import NoMarketDataError
 from tradingagents.dataflows.files import replace_file
@@ -198,15 +199,20 @@ def load_ohlcv(symbol: str, as_of_date: str, fill_gaps: bool = True) -> pd.DataF
     # re-fetch rather than serving the poisoned file forever.
     data = None
     if os.path.exists(data_file):
-        cached = pd.read_csv(data_file, on_bad_lines="skip", encoding="utf-8")
+        # Read through one handle, so its fstat names the generation read (trada-0002).
+        with open(data_file, encoding="utf-8") as handle:
+            read_stat = os.fstat(handle.fileno())
+            cached = pd.read_csv(handle, on_bad_lines="skip")
         if (
             not cached.empty
             and "Close" in cached.columns
             and _cache_is_fresh(data_file, as_of_dt, now)
         ):
             data = cached
+            acquisition.report_cache_read(read_stat)
 
     if data is None:
+        started = acquisition.fetch_started()
         # yf.download catches every error, a rate limit included, and returns
         # an empty frame. Ticker.history raises the rate limit, so it is retried.
         downloaded = yf_retry(lambda: yf.Ticker(canonical).history(
@@ -221,7 +227,12 @@ def load_ohlcv(symbol: str, as_of_date: str, fill_gaps: bool = True) -> pd.DataF
         # Only cache real data — never persist an empty frame.
         if downloaded.empty or "Close" not in downloaded.columns:
             raise_for_empty(symbol, canonical, "price rows")
-        replace_file(data_file, lambda temp: downloaded.to_csv(temp, index=False, encoding="utf-8"))
+        def write(temp):
+            downloaded.to_csv(temp, index=False, encoding="utf-8")
+            acquisition.remember_written(temp, started)
+
+        replace_file(data_file, write)
+        acquisition.report_fresh_fetch(started)
         data = downloaded
 
     data = _clean_dataframe(data)

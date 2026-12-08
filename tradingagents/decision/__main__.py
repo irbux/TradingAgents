@@ -1,7 +1,7 @@
 """``python -m tradingagents.decision --ticker NVDA --date 2026-01-09 [--out DIR] [--analysts ...]``.
 
 Runs the graph once with the configured models and writes the decision file.
-Prints the file's absolute path as the last line.
+Prints the run_id and, as the last line, the file's absolute path. A rejected\nrecord prints no path and exits with code 2.
 """
 
 from __future__ import annotations
@@ -33,12 +33,20 @@ def _default_graph(analysts: Sequence[str]) -> Any:
 
 
 def main(argv: Sequence[str] | None = None, graph_factory: Callable[[Sequence[str]], Any] | None = None) -> int:
+    import sys
+
+    from tradingagents.decision.record import DecisionContractError
     from tradingagents.decision.run import run_and_write
 
     args = parse_args(argv)
     graph = (graph_factory or _default_graph)(args.analysts)
-    _, record, path = run_and_write(graph, args.ticker, args.date, args.out)
+    try:
+        _, record, path = run_and_write(graph, args.ticker, args.date, args.out)
+    except DecisionContractError as exc:
+        print(f"decision file not written: {exc}", file=sys.stderr)
+        return 2
     print(f"action={record['action']} complete={record['complete']}")
+    print(f"run_id={record['run_id']}")
     print(path.resolve())
     return 0
 
