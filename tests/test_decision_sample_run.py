@@ -10,6 +10,9 @@ from __future__ import annotations
 
 import gc
 import json
+import os
+import shutil
+import tempfile
 from datetime import timedelta
 from pathlib import Path
 
@@ -45,17 +48,39 @@ EXPECTED = {
 
 
 class Captures:
-    """Counts the snapshot tool calls of a run."""
+    """Counts the snapshot tool calls of a run and keeps their capture ids."""
 
     def __init__(self, monkeypatch):
         self.calls = 0
+        self.ids: list[str] = []
         real = observed_tools.capture
 
         def counted(*args, **kwargs):
             self.calls += 1
-            return real(*args, **kwargs)
+            text, record = real(*args, **kwargs)
+            self.ids.append(record["capture_id"])
+            return text, record
 
         monkeypatch.setattr(observed_tools.observed_market_snapshot, "func", counted)
+
+
+@pytest.fixture
+def fast_tmp(tmp_path):
+    """A private temporary directory in memory (``/dev/shm``) when there is one.
+
+    The SQLite checkpoint saver and the upstream checkpoint helpers use
+    separate connections; on a slow disk they wait on each other's writes.
+    The tests and the real saver stay the same; only the storage is faster.
+    """
+    root = Path("/dev/shm")
+    if not (root.is_dir() and os.access(root, os.W_OK)):
+        yield tmp_path
+        return
+    path = Path(tempfile.mkdtemp(prefix="trada-0002-ckpt-", dir=root))
+    try:
+        yield path
+    finally:
+        shutil.rmtree(path, ignore_errors=True)
 
 
 def memory_entries(out: Path) -> list:
@@ -272,59 +297,67 @@ def after_analysts(kind, messages):
 
 
 @pytest.mark.unit
-def test_an_interrupted_run_resumes_with_only_the_missing_calls(tmp_path, monkeypatch):
+def test_an_interrupted_run_resumes_with_only_the_missing_calls(fast_tmp, monkeypatch):
     full = sample.model_for(sample.SCENARIOS["complete"])
-    sample.run(tmp_path / "full", "complete", full)
+    sample.run(fast_tmp / "full", "complete", full)
 
     model = sample.model_for(sample.SCENARIOS["complete"])
     model.fail_when = after_analysts
     captures = Captures(monkeypatch)
-    interrupt(tmp_path / "run", "complete", model, checkpoint_enabled=True)
+    interrupt(fast_tmp / "run", "complete", model, checkpoint_enabled=True)
     fail_at = model.failed[0]
     before = len(model.calls)
-    state, record, _ = sample.run(tmp_path / "run", "complete", model, clock_start=LATER, checkpoint_enabled=True)
+    state, record, _ = sample.run(fast_tmp / "run", "complete", model, clock_start=LATER, checkpoint_enabled=True)
     assert len(model.calls) - before == len(full.calls) - (fail_at - 1)
     assert captures.calls == 1 and record["complete"] is True
+    original = captures.ids[0]
+    assert state["price_observation"]["capture_id"] == original
+    assert record["price_observation"]["capture_id"] == original
+    assert state["decision_fields"]["observation_capture_id"] == original
 
     control = sample.model_for(sample.SCENARIOS["complete"])
     control.fail_when = after_analysts
-    interrupt(tmp_path / "control", "complete", control, checkpoint_enabled=False)
+    interrupt(fast_tmp / "control", "complete", control, checkpoint_enabled=False)
     before = len(control.calls)
-    sample.run(tmp_path / "control", "complete", control, checkpoint_enabled=False)
+    sample.run(fast_tmp / "control", "complete", control, checkpoint_enabled=False)
     assert len(control.calls) - before == len(full.calls)
 
 
 @pytest.mark.unit
 @pytest.mark.parametrize("where", [after_analysts, market_wrap_up], ids=["after-analysts", "inside-market-analyst"])
-def test_a_replacement_between_interruption_and_resume_does_not_change_the_observation(tmp_path, monkeypatch, where):
+def test_a_replacement_between_interruption_and_resume_does_not_change_the_observation(fast_tmp, monkeypatch, where):
     spec = sample.Scenario(rating="Sell", decision={"price_target": 101.0})
     model = sample.model_for(spec)
     model.fail_when = where
     captures = Captures(monkeypatch)
-    interrupt(tmp_path, "complete", model, checkpoint_enabled=True)
+    interrupt(fast_tmp, "complete", model, checkpoint_enabled=True)
     assert captures.calls == 1
+    original = captures.ids[0]
 
-    rewrite_cache(tmp_path, 101.5)
-    state, record, _ = sample.run(tmp_path, "complete", model, yahoo=Yahoo101, clock_start=LATER,
+    rewrite_cache(fast_tmp, 101.5)
+    state, record, _ = sample.run(fast_tmp, "complete", model, yahoo=Yahoo101, clock_start=LATER,
                                   checkpoint_enabled=True)
     assert captures.calls == 1                                # the snapshot tool is not called again
     assert state["price_observation"]["price"] == 100.5
+    assert state["price_observation"]["capture_id"] == original
+    assert state["decision_fields"]["observation_capture_id"] == original
     assert record["price_observation"]["price"] == 100.5
     assert record["incomplete_reasons"] == ["target_inconsistent_with_action"]
     assert record["diagnostics"]["unverified_target_price"] == 101.0
 
 
 @pytest.mark.unit
-def test_two_fresh_runs_capture_their_own_price_and_id(tmp_path, monkeypatch):
+def test_two_fresh_runs_capture_their_own_price_and_id(fast_tmp, monkeypatch):
     """A completed run clears its checkpoint: the next run of the same ticker and date starts fresh."""
     captures = Captures(monkeypatch)
-    first_state, first, _ = sample.run(tmp_path, "complete", checkpoint_enabled=True)
+    first_state, first, _ = sample.run(fast_tmp, "complete", checkpoint_enabled=True)
     gc.collect()
-    (tmp_path / "cache" / "SPY-YFin-data.csv").unlink()
-    second_state, second, _ = sample.run(tmp_path, "complete", yahoo=Yahoo101, checkpoint_enabled=True)
+    (fast_tmp / "cache" / "SPY-YFin-data.csv").unlink()
+    second_state, second, _ = sample.run(fast_tmp, "complete", yahoo=Yahoo101, checkpoint_enabled=True)
     assert captures.calls == 2
     assert (first["price_observation"]["price"], second["price_observation"]["price"]) == (100.5, 101.5)
     assert first["price_observation"]["capture_id"] != second["price_observation"]["capture_id"]
+    assert [first["price_observation"]["capture_id"], second["price_observation"]["capture_id"]] == captures.ids
     assert first["run_id"] != second["run_id"]
 
 

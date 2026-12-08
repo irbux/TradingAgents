@@ -258,13 +258,13 @@ def test_evidence_cutoff():
 def test_selection():
     ok = ds.observation()
     del ok["calls"]
-    other = dict(ok, price=101.0, capture_id="d" * 32)
+    other = dict(ok, price=101.0, capture_id=ds.OTHER_CAPTURE_ID)
     earlier = dict(ok, served_date="2026-12-07")
     assert po.select_observation([])["status"] == "missing"
     assert po.select_observation([{"status": "no_data"}])["status"] == "no_data"
     assert po.select_observation([{"status": "unparseable"}])["status"] == "unparseable"
     assert po.select_observation([earlier])["status"] == "date_not_trade_date"
     assert po.select_observation([ok, other])["status"] == "conflict"
-    same = po.select_observation([ok, dict(ok, capture_id="e" * 32)])
-    assert same["status"] == "ok" and same["calls"] == 2 and same["capture_id"] == "e" * 32
+    same = po.select_observation([ok, dict(ok, capture_id=ds.OTHER_CAPTURE_ID)])
+    assert same["status"] == "ok" and same["calls"] == 2 and same["capture_id"] == ds.OTHER_CAPTURE_ID
     assert po.select_observation([earlier, ok])["calls"] == 1

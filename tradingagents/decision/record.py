@@ -23,12 +23,13 @@ import uuid
 from datetime import UTC, datetime
 from typing import Any
 
-from tradingagents.agents.rating import RATING_REVIEW, RATINGS_5_TIER, parse_rating
+from tradingagents.agents.rating import RATING_REVIEW, RATINGS_5_TIER
 from tradingagents.dataflows import us_sessions
 from tradingagents.dataflows.price_observation import (
     check_observation,
     evidence_cutoff,
     format_time,
+    is_capture_id,
     parse_day,
     parse_time,
     reasons_for,
@@ -37,6 +38,7 @@ from tradingagents.dataflows.supported_securities import instrument_object, inst
 from tradingagents.decision.fields import (
     fields_from_text,
     has_content,
+    manager_rating,
     normalize_fields,
     resolve_horizon,
     review_date,
@@ -57,8 +59,6 @@ REASON_ORDER = (
     "target_inconsistent_with_action", *(f"empty_report:{n}" for n in EMPTY_REPORT_NAMES),
     "analyst_selection_unknown",
 )
-_TARGET_BLOCKERS = ("target_inconsistent_with_action", "missing_target_price", "evidence_reference_mismatch",
-                    "price_basis_unproven", "instrument_not_supported", "instrument_identity_unproven")
 _NUMERIC = ("target_price", "confidence", "horizon_days")
 _CORRECTION_ERRORS = ("no_structured_answer", "call_failed", "empty_response", "unusable_answer")
 
@@ -182,8 +182,8 @@ def _int_ok(value: Any) -> bool:
 
 
 def _analysts_ok(value: Any) -> bool:
-    return (isinstance(value, list) and len(set(value)) == len(value)
-            and all(isinstance(v, str) and v in ANALYST_REPORTS for v in value))
+    return (isinstance(value, list) and all(isinstance(v, str) and v in ANALYST_REPORTS for v in value)
+            and len(set(value)) == len(value))
 
 
 def _vendor_value_ok(value: Any) -> bool:
@@ -331,9 +331,11 @@ def _sentiment_ok(text: Any) -> bool:
 def _decision_ok(text: Any, fields_source: str | None, empty_fields: list) -> bool:
     if not has_content(text):
         return False
-    if fields_source == "structured":
-        return not empty_fields
     values = label_values(text)
+    if fields_source == "structured":
+        # The saved flags and the rendered narrative must both have content.
+        return (not empty_fields and has_content(values.get("Executive Summary"))
+                and has_content(values.get("Investment Thesis")))
     if "Executive Summary" in values or "Investment Thesis" in values:
         return has_content(values.get("Executive Summary")) and has_content(values.get("Investment Thesis"))
     return _narrative_ok(text)
@@ -423,12 +425,18 @@ def build_decision_record(
     trade_day = parse_day(trade_date)
     if trade_day is None:
         raise DecisionContractError("trade_date must be a canonical YYYY-MM-DD calendar date")
-    asset_type = state.get("asset_type", "stock")
+    # A state without an asset type has no proven instrument identity.
+    asset_type = state["asset_type"] if isinstance(state.get("asset_type"), str) else "unknown"
     text = state.get("final_trade_decision") if isinstance(state.get("final_trade_decision"), str) else ""
 
     # 2. Settings.
     clean_settings, dropped, required_analysts, selection_unknown = allowlisted_settings(
         settings, state.get("run_settings"))
+    # The run's own selection travels with the state (run_settings). Without
+    # it, an argument alone cannot say which reports the run required.
+    saved = state.get("run_settings")
+    if not (isinstance(saved, dict) and _analysts_ok(saved.get("analysts"))):
+        selection_unknown = True
 
     # 3. Rating.
     if "final_rating" in state:
@@ -436,7 +444,7 @@ def build_decision_record(
         rating = stored_rating if stored_rating in RATINGS_5_TIER else RATING_REVIEW
     else:
         stored_rating = None
-        rating = parse_rating(text)
+        rating = manager_rating(text)
     action = action_for(rating)
 
     # 1 and 4. Fields: normalized; the 3 numbers always as the decision text's block states them.
@@ -473,13 +481,14 @@ def build_decision_record(
     codes = check_observation(observation, ticker=ticker, trade_date=trade_date, as_of=as_of,
                               decided_at=decided_at, generated_at=now)
     if action in ("buy", "sell"):
-        if not codes and meta["observation_capture_id"] != observation.get("capture_id"):
+        if not codes and not (is_capture_id(meta["observation_capture_id"])
+                              and meta["observation_capture_id"] == observation.get("capture_id")):
             codes.append("capture_id_differs")
         if cutoff_source == "derived":
             codes.append("cutoff_derived")
         if differs:
             codes.append("fields_differ")
-        if parse_rating(text) != rating:
+        if manager_rating(text) != rating:
             codes.append("rating_text_differs")
     valid = not codes
 
@@ -497,13 +506,18 @@ def build_decision_record(
         reasons += [f"missing_{name}" for name in _NUMERIC if fields[name] is None]
         if valid and target is not None and not target_is_consistent(action, target, observation["price"]):
             reasons.append("target_inconsistent_with_action")
+        # A buy or sell needs the market analyst in the run's selection and its report.
+        if "market" not in required_analysts:
+            reasons.append("empty_report:market")
     reasons += empty_reports(state, required_analysts, meta["source"], fields["empty_fields"])
     if selection_unknown:
         reasons.append("analyst_selection_unknown")
     reasons = _ordered(reasons)
 
-    published = (action in ("buy", "sell") and valid and target is not None
-                 and not any(r in reasons for r in _TARGET_BLOCKERS))
+    # A top-level target only on a complete buy or sell; any other candidate goes to diagnostics.
+    published = action in ("buy", "sell") and valid and target is not None and not reasons
+    # The observation is a record property only when it passed and the cutoff is the decision's own.
+    observed = valid and cutoff_source == "decision" and isinstance(observation, dict)
     analyst_reports = {name: state[key] for name, key in ANALYST_REPORTS.values()
                        if isinstance(state.get(key), str) and has_content(state[key])}
 
@@ -528,7 +542,7 @@ def build_decision_record(
         "rating": rating,
         "incomplete_reasons": reasons,
         "instrument": instrument,
-        "price_observation": copy.deepcopy(observation) if valid else None,
+        "price_observation": copy.deepcopy(observation) if observed else None,
         "time_horizon": fields["time_horizon"],
         "horizon_review_date": review_date(trade_day, fields["horizon_days"]),
         "decision_text": text,
@@ -538,7 +552,7 @@ def build_decision_record(
             "retried": meta["retried"],
             "correction_error": meta["correction_error"],
             "correction_error_type": meta["correction_error_type"],
-            "price_observation": copy.deepcopy(observation) if isinstance(observation, dict) and not valid
+            "price_observation": copy.deepcopy(observation) if isinstance(observation, dict) and not observed
             else None,
             "observation_violations": codes or None,
             "model_current_price": fields["current_price"],
@@ -648,9 +662,9 @@ def check_producer_rules(data: Any) -> None:
     # 3. Rating and action.
     if action != action_for(rating):
         defects.append("action is not the map value of rating")
-    if get("complete") is True and (rating not in RATINGS_5_TIER or parse_rating(text) != rating):
+    if get("complete") is True and (rating not in RATINGS_5_TIER or manager_rating(text) != rating):
         defects.append("a complete record needs its rating in decision_text")
-    if "target_price" in data and parse_rating(text) != rating:
+    if "target_price" in data and manager_rating(text) != rating:
         defects.append("a record with a target needs its rating in decision_text")
 
     # 4. Manager fields, from the field block of decision_text.
@@ -686,8 +700,8 @@ def check_producer_rules(data: Any) -> None:
         elif not (_is_number(observation.get("price")) and _is_number(target)
                   and target_is_consistent(action, target, observation["price"])):
             defects.append("target_price is on the wrong side of the observed price")
-        if any(r in reasons for r in _TARGET_BLOCKERS):
-            defects.append("a target cannot be published with these incomplete reasons")
+        if reasons or get("complete") is not True:
+            defects.append("a target is published only on a complete record")
 
     # 7. Complete buy or sell.
     if get("complete") is True and action in ("buy", "sell"):
@@ -695,6 +709,11 @@ def check_producer_rules(data: Any) -> None:
             defects.append("a complete buy or sell needs target, confidence, horizon and observation")
         if not isinstance(instrument, dict) or instrument.get("identity") != "listed":
             defects.append("a complete buy or sell needs a listed instrument")
+        reports = get("analyst_reports")
+        selected = (get("settings") or {}).get("analysts") if isinstance(get("settings"), dict) else None
+        if not (isinstance(reports, dict) and has_content(reports.get("market"))
+                and isinstance(selected, list) and "market" in selected):
+            defects.append("a complete buy or sell needs the market analyst and its report")
 
     # 8. Hold.
     if action == "hold" and "target_price" in data:
@@ -703,6 +722,13 @@ def check_producer_rules(data: Any) -> None:
     # 9. Official close.
     if get("official_close_checked") is not False:
         defects.append("official_close_checked must be present and false")
+
+    # 10. Settings: only allowlisted keys with values that pass their grammar.
+    if "settings" in data:
+        settings = get("settings")
+        clean, dropped, _, _ = allowlisted_settings(settings if isinstance(settings, dict) else None, None)
+        if not isinstance(settings, dict) or dropped or clean != settings:
+            defects.append("settings hold a key or value outside the allowlist")
 
     if defects:
         raise DecisionContractError("; ".join(defects))

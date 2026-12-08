@@ -153,7 +153,7 @@ def test_a_missing_or_wrong_cutoff_is_derived(cutoff, decided):
 
 @pytest.mark.unit
 def test_the_capture_id_binds_the_manager_to_the_observation():
-    data = build(ds.state(capture_id="d" * 32)).as_dict()
+    data = build(ds.state(capture_id=ds.OTHER_CAPTURE_ID)).as_dict()
     assert data["incomplete_reasons"] == ["evidence_reference_mismatch"]
     assert data["diagnostics"]["observation_violations"] == ["capture_id_differs"]
 

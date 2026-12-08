@@ -88,10 +88,14 @@ def next_session(day) -> date | None:
     return nth_session_after(day, 1)
 
 
+# More sessions than the calendar holds: bounded before any date arithmetic.
+MAX_SESSION_COUNT = 10_000
+
+
 def nth_session_after(day, n: int) -> date | None:
     """The ``n``-th session strictly after ``day``; ``None`` past the calendar's end."""
     day = _day(day)
-    if day is None or isinstance(n, bool) or not isinstance(n, int) or n < 1:
+    if day is None or isinstance(n, bool) or not isinstance(n, int) or n < 1 or n > MAX_SESSION_COUNT:
         return None
     end = min(day + timedelta(days=7 * n + 14), date.fromisoformat(CALENDAR_END))
     if day >= end or not _in_range(day):

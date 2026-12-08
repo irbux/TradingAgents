@@ -167,6 +167,7 @@ def test_a_future_fetch_time_is_refused(env, monkeypatch):
     ([{"kind": "fresh_fetch", "started_at": at("2026-12-09T21:40:01Z")}],
      (at("2026-12-09T21:40:01Z"), "fresh_fetch")),
     ([{"kind": "cache", "started_at": at("2026-12-09T21:35:00Z")}], (at("2026-12-09T21:35:00Z"), "cache_generation")),
+    ([{"kind": "cache", "started_at": at("2026-12-09T21:35:00Z"), "changed": True}], (None, "changed")),
 ])
 def test_acquisition_time(events, expected):
     assert ot.acquisition_time(events, at("2026-12-09T21:40:00Z"), at("2026-12-09T21:40:02Z")) == expected
@@ -258,3 +259,121 @@ def test_the_chain_is_read_from_the_router(env):
 def test_now_is_utc():
     assert us_sessions.utcnow().tzinfo is not None
     assert abs(us_sessions.utcnow() - datetime.now(UTC)) < timedelta(seconds=5)
+
+
+# Round 2, item 1: in-place changes during the read.
+
+class _Handle:
+    """An open handle whose first read runs ``before_read`` (another writer)."""
+
+    def __init__(self, handle, before_read):
+        self.handle, self.before_read = handle, before_read
+
+    def fileno(self):
+        return self.handle.fileno()
+
+    def read(self, *args):
+        self.before_read()
+        return self.handle.read(*args)
+
+
+def _during_read(monkeypatch, action):
+    real = acquisition.read_cache
+    monkeypatch.setattr(acquisition, "read_cache", lambda handle, path: real(_Handle(handle, action), path))
+
+
+def _rewrite_in_place(data_file, close, keep_mtime=False):
+    stat = os.stat(data_file)
+    text = sample.price_rows(close, end=TRADE).reset_index().to_csv(index=False)
+    with open(data_file, "r+", encoding="utf-8") as handle:     # same inode, no rename
+        handle.write(text)
+        handle.truncate()
+    if keep_mtime:
+        os.utime(data_file, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+
+
+@pytest.fixture
+def registered(env, monkeypatch):
+    """A cache file written by a fetch of this process at 21:35:01Z; later reads are cache hits."""
+    set_clock, data_file = env
+    set_clock("2026-12-09T21:35:00Z")
+    _, first = capture()
+    assert first["acquired_at"] == "2026-12-09T21:35:01Z"
+    monkeypatch.setattr(ohlcv, "_cache_is_fresh", lambda *a: True)
+    set_clock("2026-12-09T21:40:00Z")
+    return data_file
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("keep_mtime", [False, True])
+def test_an_in_place_refresh_during_the_read_is_undated(registered, monkeypatch, keep_mtime):
+    """Review 2 finding 1: the close changed from 100.5 to 101.5 between fstat and read."""
+    _during_read(monkeypatch, lambda: _rewrite_in_place(registered, 101.5, keep_mtime))
+    _, record = capture()
+    assert record["price"] == 101.5
+    assert (record["acquired_at"], record["acquisition"]) == (None, "changed")
+    assert check(record) == ["acquisition_unproven"]
+
+
+@pytest.mark.unit
+def test_an_in_place_restore_of_older_rows_is_undated(env, monkeypatch):
+    """SME finding 1: the registered file held 101 fetched at 16:37:01; a writer put back 100 in place."""
+    set_clock, data_file = env
+    Yahoo.close = 101.0
+    set_clock("2026-12-09T21:37:00Z")
+    capture()
+    monkeypatch.setattr(ohlcv, "_cache_is_fresh", lambda *a: True)
+    _during_read(monkeypatch, lambda: _rewrite_in_place(data_file, 100.0))
+    set_clock("2026-12-09T21:40:00Z")
+    _, record = capture()
+    assert record["price"] == 100.0 and record["acquired_at"] is None
+    assert check(record) == ["acquisition_unproven"]
+
+
+@pytest.mark.unit
+def test_an_in_place_change_before_the_read_is_undated(registered):
+    """Bytes that no fetch of this process wrote have no fetch time, even when the read is stable."""
+    _rewrite_in_place(registered, 101.5, keep_mtime=True)
+    _, record = capture()
+    assert record["price"] == 101.5
+    assert (record["acquired_at"], record["acquisition"]) == (None, "unknown")
+    assert check(record) == ["acquisition_unproven"]
+
+
+@pytest.mark.unit
+def test_a_pathname_removed_after_the_read(registered, monkeypatch):
+    """Review 2 finding 1: no FileNotFoundError, and the read is undated."""
+    real_read = _Handle.read
+
+    def read_then_remove(self, *args):
+        data = real_read(self, *args)
+        os.unlink(registered)
+        return data
+
+    monkeypatch.setattr(_Handle, "read", read_then_remove)
+    _during_read(monkeypatch, lambda: None)
+    _, record = capture()
+    assert record["price"] == sample.CLOSE
+    assert (record["acquired_at"], record["acquisition"]) == (None, "changed")
+    assert check(record) == ["acquisition_unproven"]
+
+
+@pytest.mark.unit
+def test_freshness_uses_the_generation_that_was_read(env, monkeypatch):
+    """The freshness decision gets the read handle's modification time, not the path's."""
+    set_clock, data_file = env
+    capture()
+    seen = []
+    monkeypatch.setattr(ohlcv, "_cache_is_fresh", lambda f, a, n, written_at=None: seen.append(written_at) or True)
+    stat = os.stat(data_file)
+    capture()
+    assert seen == [stat.st_mtime]
+
+
+@pytest.mark.unit
+def test_a_call_whose_end_precedes_its_start_is_refused(registered, monkeypatch):
+    """Review 2 finding 1: a reversed clock around a cache hit."""
+    times = iter([at("2026-12-09T21:40:00Z"), at("2026-12-09T21:39:00Z")])
+    monkeypatch.setattr(us_sessions, "utcnow", lambda: next(times))
+    _, record = capture()
+    assert (record["acquired_at"], record["acquisition"]) == (None, "inconsistent")

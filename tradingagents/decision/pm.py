@@ -13,7 +13,7 @@ from __future__ import annotations
 import logging
 from typing import Any
 
-from tradingagents.agents.rating import RATINGS_5_TIER, parse_rating
+from tradingagents.agents.rating import RATINGS_5_TIER
 from tradingagents.agents.structured import invoke_structured
 from tradingagents.dataflows import us_sessions
 from tradingagents.dataflows.price_observation import (
@@ -26,6 +26,7 @@ from tradingagents.decision.fields import (
     BLOCK_HEADING,
     fields_from_decision,
     fields_from_text,
+    manager_rating,
     render_decision,
     resolve_horizon,
 )
@@ -95,7 +96,7 @@ def correction_prompt(prompt: str, defects: list[str], observation: dict | None)
 
 def _text_answer(text: Any) -> tuple[str, str, dict]:
     text = text if isinstance(text, str) else ""
-    return text, parse_rating(text), fields_from_text(text)
+    return text, manager_rating(text), fields_from_text(text)
 
 
 def _structured_answer(decision: Any) -> tuple[str, str, dict]:

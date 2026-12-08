@@ -48,12 +48,18 @@ def acquisition_time(events: list, t_before: datetime, t_after: datetime) -> tup
     """``(acquired_at, acquisition)`` for the 1 load of a snapshot call.
 
     A fresh fetch made during this call is dated by the time just before its
-    request. A cache read is dated only when its exact file generation was
-    written by a fetch of this process. Anything else is ``(None, reason)``.
+    request. A cache read is dated only when the exact bytes it read were
+    written by a fetch of this process and the file did not change during the
+    read. A call whose end precedes its start, and anything else, is
+    ``(None, reason)``.
     """
+    if t_after < t_before:
+        return None, "inconsistent"
     if len(events) != 1:
         return None, "ambiguous" if events else "unknown"
     event = events[0]
+    if event.get("changed"):
+        return None, "changed"
     started = event.get("started_at")
     if not isinstance(started, datetime) or started.tzinfo is None:
         return None, "unknown"

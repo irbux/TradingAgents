@@ -158,8 +158,19 @@ _TYPES = {
 }
 
 
+# The form ``uuid.uuid4().hex`` gives: 32 lower-case hex digits, version 4, RFC 4122 variant.
+_CAPTURE_ID = re.compile(r"^[0-9a-f]{12}4[0-9a-f]{3}[89ab][0-9a-f]{15}$")
+
+
+def is_capture_id(value) -> bool:
+    """Whether ``value`` has the form of a capture id the wrapper generates."""
+    return isinstance(value, str) and bool(_CAPTURE_ID.match(value))
+
+
 def _malformed(obs: dict) -> bool:
     if set(obs) != OBSERVATION_KEYS:
+        return True
+    if not is_capture_id(obs.get("capture_id")):
         return True
     for key, kind in _TYPES.items():
         if not isinstance(obs[key], kind):

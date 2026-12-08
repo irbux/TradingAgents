@@ -8,6 +8,7 @@ accepted only with ``complete=false`` and no ``target_price``.
 from __future__ import annotations
 
 import contextlib
+import copy
 import json
 import os
 import tempfile
@@ -24,14 +25,20 @@ from tradingagents.decision.record import (
 
 
 def _accepted(record) -> dict:
-    if isinstance(record, DecisionRecord):
-        return record.as_dict()
-    if isinstance(record, dict):
-        if record.get("complete") is not False or "target_price" in record:
+    """A detached copy of the record to publish, checked after it is taken."""
+    if type(record) is DecisionRecord:
+        # The concrete builder-made type only; DecisionRecord.as_dict, not an override.
+        return DecisionRecord.as_dict(record)
+    if type(record) is dict:
+        try:
+            data = copy.deepcopy(record)
+        except Exception as exc:  # noqa: BLE001 - a record that cannot be copied is not published
+            raise DecisionContractError(f"the record cannot be copied: {type(exc).__name__}") from exc
+        if data.get("complete") is not False or "target_price" in data:
             raise DecisionContractError(
                 "a plain dict can be written only with complete=false and no target_price; "
                 "use build_decision_record")
-        return json.loads(json.dumps(record, allow_nan=True))
+        return data
     raise DecisionContractError("write a DecisionRecord or an incomplete record without a target")
 
 

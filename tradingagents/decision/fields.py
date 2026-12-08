@@ -16,11 +16,13 @@ from __future__ import annotations
 
 import math
 import re
+import unicodedata
 from datetime import date, timedelta
 from typing import Any
 
 from pydantic import Field, PrivateAttr, field_validator, model_validator
 
+from tradingagents.agents.rating import RATING_REVIEW, RATINGS_5_TIER
 from tradingagents.agents.schemas import PortfolioDecision, render_pm_decision
 from tradingagents.dataflows import us_sessions
 
@@ -68,11 +70,15 @@ def clean_field_value(value: str) -> str:
 
 
 def has_content(value: Any) -> bool:
-    """Not empty and not a placeholder, after white space and Markdown marks are removed."""
+    """Not empty and not a placeholder, after white space and Markdown marks are removed.
+
+    A text of markup only (``---``, ``***``, ``| |``) has no letter or digit
+    and so no content.
+    """
     if not isinstance(value, str):
         return False
-    text = re.sub(r"[*_`#>]", "", value).strip().rstrip(".").strip().lower()
-    return bool(text) and text not in EMPTY_VALUES
+    text = " ".join(re.sub(r"[*_`#>]", "", value).split()).rstrip(".").strip().lower()
+    return any(c.isalnum() for c in text) and text not in EMPTY_VALUES
 
 
 # ---------------------------------------------------------------------------
@@ -201,10 +207,14 @@ def _as_date(value) -> date | None:
 
 
 def review_date(trade_date, horizon_days) -> str | None:
+    """The trade date plus ``horizon_days``; ``None`` when that date cannot be represented."""
     day = _as_date(trade_date)
     if day is None or not isinstance(horizon_days, int) or isinstance(horizon_days, bool):
         return None
-    return (day + timedelta(days=horizon_days)).isoformat()
+    try:
+        return (day + timedelta(days=horizon_days)).isoformat()
+    except OverflowError:
+        return None
 
 
 def _clean_time_horizon(value: Any) -> str | None:
@@ -220,6 +230,34 @@ def _raw_text(value: Any) -> str | None:
     if isinstance(value, float) and not math.isfinite(value):
         return str(value)
     return str(value)[:80]
+
+
+# ---------------------------------------------------------------------------
+# The manager's own rating
+# ---------------------------------------------------------------------------
+
+_OWN_RATING_LINE = re.compile(
+    r"^\s*(?:(?:[-+*\u2022]|\d+[.)])\s+)?[\s*_#]*"
+    r"(?:(?:final|our|overall|my|recommended)\s+)*rating[\s*_]*[:\-\u2010-\u2015][\s*_]*"
+    r"(?P<value>[^\s*_.,;:()]*)", re.IGNORECASE)
+_RATINGS = {r.lower(): r for r in RATINGS_5_TIER}
+
+
+def manager_rating(text: Any) -> str:
+    """The rating the decision text gives as its own, or ``REVIEW``.
+
+    Only the manager's own rating lines count ("**Rating**: X", "Final Rating: X").
+    Every such line must name the same one of the 5 ratings. No such line, an
+    abstention or an unknown value ("Unrated", "N/A") gives ``REVIEW``. A label
+    of someone else ("consensus rating: Buy") is never read.
+    """
+    if not isinstance(text, str):
+        return RATING_REVIEW
+    found = set()
+    for line in unicodedata.normalize("NFKC", text).splitlines():
+        if m := _OWN_RATING_LINE.match(line):
+            found.add(_RATINGS.get(m.group("value").lower(), RATING_REVIEW))
+    return found.pop() if len(found) == 1 else RATING_REVIEW
 
 
 # ---------------------------------------------------------------------------
@@ -424,13 +462,21 @@ def fields_from_text(text: Any) -> dict:
 
 
 def resolve_horizon(fields: dict, trade_date) -> dict:
-    """Convert a session-count horizon with the trade date; the result is a new dict."""
+    """Convert a session-count horizon with the trade date; the result is a new dict.
+
+    A horizon whose review date cannot be represented is missing.
+    """
     fields = dict(fields)
     sessions = fields.get("horizon_sessions")
     if fields.get("horizon_days") is None and isinstance(sessions, int) and not isinstance(sessions, bool):
         fields["horizon_days"] = sessions_to_days(trade_date, sessions) if sessions >= 1 else None
         if fields["horizon_days"] is None:
             fields["horizon_days_source"] = None
+    days = fields.get("horizon_days")
+    if days is not None and _as_date(trade_date) is not None and review_date(trade_date, days) is None:
+        # The review date cannot be represented: the horizon is missing.
+        fields["horizon_days"] = None
+        fields["horizon_days_source"] = None
     return fields
 
 

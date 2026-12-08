@@ -31,7 +31,9 @@ def run_and_write(
     same name is never the result of this run: match the ``run_id``.
     """
     final_state, _ = graph.propagate(ticker, trade_date, asset_type=asset_type, portfolio=portfolio)
-    record = build_decision_record(
-        final_state, run_id=run_id, settings=graph.run_settings(), risk_profile=risk_profile)
+    # The run's settings, its analyst selection included, travel with the state,
+    # so a rebuild from this state cannot drop a report the run required.
+    final_state["run_settings"] = graph.run_settings()
+    record = build_decision_record(final_state, run_id=run_id, risk_profile=risk_profile)
     path = write_decision_file(record, out_dir if out_dir is not None else default_decisions_dir(graph))
     return final_state, record, path

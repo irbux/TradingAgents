@@ -17,7 +17,8 @@ ACQUIRED = "2026-12-08T22:00:01Z"
 CAPTURED = "2026-12-08T22:00:02Z"
 DECIDED = "2026-12-08T22:00:03Z"
 NOW = datetime(2026, 12, 8, 22, 0, 10, tzinfo=UTC)
-CAPTURE_ID = "c" * 32
+CAPTURE_ID = "0e2c56d8d18c4fe4996f8fd138ffe21d"   # a uuid4 hex
+OTHER_CAPTURE_ID = "5f1b0c3e9a2d4b7c8e6f0a1b2c3d4e5f"
 
 NARRATIVE = ("The market report shows steady demand, firm breadth and a constructive trend, while valuation "
              "stays reasonable against peers and the risk debate favours a gradual entry next quarter.")
