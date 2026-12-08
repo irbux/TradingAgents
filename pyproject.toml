@@ -35,6 +35,9 @@ dev = [
     "ruff>=0.16",
     "pytest>=8.0",
     "pytest-subtests>=0.13",
+    # The decision contract test validates with JSON Schema (date-time format checks).
+    "jsonschema>=4.21",
+    "rfc3339-validator>=0.1.4",
 ]
 # Amazon Bedrock support (AWS SigV4 auth + boto3). Optional so the core install
 # stays lean: pip install "tradingagents[bedrock]".

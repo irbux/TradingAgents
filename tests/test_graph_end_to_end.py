@@ -22,6 +22,7 @@ from tradingagents.agents import context, schemas
 from tradingagents.agents.analysts import sentiment_analyst
 from tradingagents.dataflows import router
 from tradingagents.dataflows.vendors.yahoo import market as yahoo_market, snapshot
+from tradingagents.decision.fields import DecisionFields
 from tradingagents.default_config import DEFAULT_CONFIG
 from tradingagents.graph import trading_graph
 
@@ -39,6 +40,11 @@ STRUCTURED = {
     schemas.PortfolioDecision: schemas.PortfolioDecision(
         rating=schemas.PortfolioRating.OVERWEIGHT, executive_summary="s",
         investment_thesis="Street consensus rating: Buy (28 of 35 analysts)."),
+    # The Portfolio Manager asks for this subclass (trada-0002): a complete buy.
+    DecisionFields: DecisionFields(
+        rating=schemas.PortfolioRating.OVERWEIGHT, executive_summary="s",
+        investment_thesis="Street consensus rating: Buy (28 of 35 analysts).",
+        current_price=100.5, price_target=120.0, confidence=0.7, horizon_days=90),
     schemas.SentimentReport: schemas.SentimentReport(
         overall_band=schemas.SentimentBand.NEUTRAL, overall_score=5.0, confidence="low", narrative="n"),
 }
