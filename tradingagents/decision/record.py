@@ -629,7 +629,8 @@ def build_decision_record(
             "stored_rating": str(stored_rating)[:40] if stored_rating is not None else None,
             "text_rating": manager_rating(text),
             "dropped_settings": dropped or None,
-            "run_analysts": run_analysts if not selection_unknown else None,
+            # The valid saved selection, also when the caller's selection is unknown.
+            "run_analysts": run_analysts or None,
         },
     }
     record = _drop_none(record)
@@ -793,24 +794,28 @@ def check_producer_rules(data: Any) -> None:
                 and isinstance(run_analysts, list) and "market" in run_analysts):
             defects.append("a complete buy or sell needs the market analyst and its report")
 
-    # 7a. Plain Markdown: the raw HTML reasons of the required fields the record holds (report_reasons).
+    # 7a. Plain Markdown: the raw HTML reasons of the report fields the record holds must be
+    # report_reasons for its recorded selection (the run's saved analysts plus a caller's valid ones).
     reports = get("analyst_reports") if isinstance(get("analyst_reports"), dict) else {}
     settings = get("settings") if isinstance(get("settings"), dict) else {}
-    run_analysts = diagnostics.get("run_analysts")
-    market_gate = action in ("buy", "sell") and not (isinstance(run_analysts, list) and "market" in run_analysts)
-    selected = settings.get("analysts") if isinstance(settings.get("analysts"), list) else []
-    expected = set(report_reasons({**reports, "final_trade_decision": text}, selected, market_gate=market_gate))
-    if expected - set(reasons):
-        missing = ", ".join(sorted(expected - set(reasons)))
+    run_analysts = diagnostics.get("run_analysts") if isinstance(diagnostics.get("run_analysts"), list) else []
+    added = settings.get("analysts") if isinstance(settings.get("analysts"), list) else []
+    selected = [key for key in ANALYST_REPORTS if key in run_analysts or key in added]
+    market_gate = action in ("buy", "sell") and "market" not in run_analysts
+    expected = {r for r in report_reasons({**reports, "final_trade_decision": text}, selected,
+                                          market_gate=market_gate) if r.startswith("raw_html_in_report:")}
+    known = [r for r in reasons if isinstance(r, str)]
+    checked = {name for name, _ in ANALYST_REPORTS.values()} | {"final_trade_decision"}
+    recorded = {r for r in known if r.startswith("raw_html_in_report:") and r.split(":", 1)[1] in checked}
+    if expected - recorded:
+        missing = ", ".join(sorted(expected - recorded))
         defects.append(f"a required field holds raw HTML without its reason ({missing})")
-    seen = {r.split(":", 1)[1] for r in reasons if isinstance(r, str) and r.startswith("raw_html_in_report:")}
-    if any(f"empty_report:{name}" in reasons for name in seen):
+    if recorded - expected:
+        extra = ", ".join(sorted(recorded - expected))
+        defects.append(f"a raw_html_in_report reason names a field that is not required or has no raw HTML ({extra})")
+    seen = {r.split(":", 1)[1] for r in known if r.startswith("raw_html_in_report:")}
+    if any(f"empty_report:{name}" in known for name in seen):
         defects.append("a field has both an empty_report and a raw_html_in_report reason")
-    held = {name for key, (name, _) in ANALYST_REPORTS.items() if key in selected} | {"final_trade_decision"}
-    if market_gate:
-        held.discard("market")
-    if any(f"raw_html_in_report:{name}" in reasons and f"raw_html_in_report:{name}" not in expected for name in held):
-        defects.append("a raw_html_in_report reason names a field without raw HTML")
 
     # 8. Hold.
     if action == "hold" and "target_price" in data:

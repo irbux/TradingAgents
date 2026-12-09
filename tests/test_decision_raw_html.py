@@ -252,7 +252,7 @@ def test_the_writer_refuses_an_incomplete_record_without_its_raw_html_reason(tmp
 def test_the_writer_refuses_a_raw_html_reason_for_a_plain_field(tmp_path):
     data = build_decision_record(ds.state(fields={"price_target": None}), now=ds.NOW).as_dict()
     data["incomplete_reasons"] = ["missing_target_price", "raw_html_in_report:market"]
-    with pytest.raises(DecisionContractError, match="names a field without raw HTML"):
+    with pytest.raises(DecisionContractError, match="not required or has no raw HTML"):
         write_decision_file(data, tmp_path)
 
 
@@ -306,3 +306,68 @@ def test_each_writing_agent_is_told_to_write_plain_markdown(tmp_path):
                    "As the Portfolio Manager"):                        # final decision
         found = [p for p in prompts if marker in p]
         assert found and all(PLAIN_MARKDOWN.strip() in p for p in found), marker
+
+
+# Tiny fix (owner decision 2026-12-09): an unknown caller selection keeps the valid saved one.
+
+UNKNOWN = {"analysts": ["market", "astrology"]}
+
+
+def test_a_rebuild_with_an_unknown_caller_analyst_is_incomplete(tmp_path):
+    state, record, _ = sample.run(tmp_path / "run", "complete")
+    assert (record["complete"], record["target_price"]) == (True, 120.0)
+    rebuilt = build_decision_record(state, settings=UNKNOWN)
+    data = rebuilt.as_dict()
+    assert (data["complete"], data["incomplete_reasons"]) == (False, ["analyst_selection_unknown"])
+    assert "target_price" not in data
+    assert data["diagnostics"]["run_analysts"] == state["run_settings"]["analysts"]
+    assert write_decision_file(rebuilt, tmp_path / "rebuilt").exists()
+
+
+def test_the_writer_accepts_the_base_record_for_an_unknown_caller_analyst(tmp_path):
+    # 2b14b4de3 wrote this record without diagnostics.run_analysts.
+    state, _, _ = sample.run(tmp_path / "run", "complete")
+    data = build_decision_record(state, settings=UNKNOWN).as_dict()
+    del data["diagnostics"]["run_analysts"]
+    assert data["action"] == "buy" and data["incomplete_reasons"] == ["analyst_selection_unknown"]
+    assert write_decision_file(data, tmp_path / "base").exists()
+
+
+# QA at 2123e6898: the writer takes the required fields from the record's recorded selection.
+
+def _incomplete_raw_market():
+    final = ds.state(market_report=f"{ds.NARRATIVE} {SPAN}", fields={"price_target": None},
+                     run_settings={"analysts": ["market", "news"]})
+    data = build_decision_record(final, now=ds.NOW).as_dict()
+    assert data["incomplete_reasons"] == ["missing_target_price", "raw_html_in_report:market"]
+    data["incomplete_reasons"] = ["missing_target_price"]
+    return data
+
+
+def test_a_malformed_reason_is_a_contract_error(tmp_path):
+    data = build_decision_record(ds.state(fields={"price_target": None}), now=ds.NOW).as_dict()
+    data["incomplete_reasons"] = ["missing_target_price", {"reason": "x"}]
+    with pytest.raises(DecisionContractError, match="incomplete_reasons must list known reason names"):
+        check_producer_rules(data)
+
+
+@pytest.mark.parametrize("settings", [None, {"analysts": ["news"]}], ids=["no-settings", "settings-omit-market"])
+def test_the_writer_reads_the_recorded_run_selection(tmp_path, settings):
+    data = _incomplete_raw_market()
+    if settings is None:
+        del data["settings"]
+    else:
+        data["settings"] = settings
+    assert data["diagnostics"]["run_analysts"] == ["market", "news"]
+    with pytest.raises(DecisionContractError, match=r"without its reason \(raw_html_in_report:market\)"):
+        write_decision_file(data, tmp_path)
+    assert not tmp_path.exists() or not any(tmp_path.iterdir())
+
+
+def test_the_writer_refuses_a_raw_html_reason_for_an_unselected_report(tmp_path):
+    final = ds.state(fields={"price_target": None}, run_settings={"analysts": ["market"]})
+    data = build_decision_record(final, now=ds.NOW).as_dict()
+    assert "news" in data["analyst_reports"] and not has_raw_html(data["analyst_reports"]["news"])
+    data["incomplete_reasons"] = ["missing_target_price", "raw_html_in_report:news"]
+    with pytest.raises(DecisionContractError, match=r"not required or has no raw HTML \(raw_html_in_report:news\)"):
+        write_decision_file(data, tmp_path)
