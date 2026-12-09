@@ -120,14 +120,15 @@ def test_code_text_is_visible(value):
 
 @pytest.mark.unit
 @pytest.mark.parametrize("value", ["<template>draft</template>", "<template><p>draft</p></template>"])
-def test_template_content_is_invisible(value):
-    assert not f.has_content(value)
+def test_template_content_is_raw_html(value):
+    # trada-0010 (owner decision 2026-12-09): raw HTML makes a report broken.
+    assert f.has_raw_html(value)
 
 
 @pytest.mark.unit
-def test_a_template_market_report_is_empty():
+def test_a_template_market_report_is_broken():
     data = build_decision_record(ds.state(market_report="<template>draft</template>"), now=ds.NOW).as_dict()
-    assert "empty_report:market" in data["incomplete_reasons"] and "target_price" not in data
+    assert data["incomplete_reasons"] == ["raw_html_in_report:market"] and "target_price" not in data
 
 
 @pytest.mark.unit

@@ -106,8 +106,6 @@ EMPTY_DOCUMENTS = [
 VISIBLE_DOCUMENTS = [
     "Revenue grew 3% on firm demand.",
     "| Metric | Value |\n|---|---|\n| Close | 100.5 |",
-    "<p>Revenue grew</p>",
-    "<b>Up</b> on volume",
     "```\nclose 100.5\n```",
     "[market report](https://example.org) shows demand",
     "![Revenue grew](x.png)",          # the report renderer has images off: the reader sees the text
@@ -126,11 +124,27 @@ def test_a_visible_document_has_content(value):
     assert f.has_content(value)
 
 
+# Raw HTML in a report makes it broken, visible words or not (trada-0010, owner decision 2026-12-09).
+HTML_DOCUMENTS = ["<p>Revenue grew</p>", "<b>Up</b> on volume"]
+
+
+def broken(value, name):
+    return f"raw_html_in_report:{name}" if f.has_raw_html(value) else f"empty_report:{name}"
+
+
 @pytest.mark.unit
 @pytest.mark.parametrize("value", EMPTY_DOCUMENTS)
 def test_an_invisible_market_report_is_empty(value):
     data = build(ds.state(market_report=value)).as_dict()
-    assert "empty_report:market" in data["incomplete_reasons"] and "target_price" not in data
+    assert broken(value, "market") in data["incomplete_reasons"] and "target_price" not in data
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("value", HTML_DOCUMENTS)
+def test_a_market_report_with_visible_html_is_broken(value):
+    assert f.has_raw_html(value)
+    data = build(ds.state(market_report=value)).as_dict()
+    assert data["incomplete_reasons"] == ["raw_html_in_report:market"] and "target_price" not in data
 
 
 @pytest.mark.unit
@@ -144,7 +158,7 @@ def test_a_visible_market_report_stays_complete(value):
 @pytest.mark.parametrize("value", EMPTY_DOCUMENTS[:5])
 def test_an_invisible_structured_narrative_is_empty(value):
     data = build(ds.state(fields={"executive_summary": value, "investment_thesis": value})).as_dict()
-    assert "empty_report:final_trade_decision" in data["incomplete_reasons"] and "target_price" not in data
+    assert broken(value, "final_trade_decision") in data["incomplete_reasons"] and "target_price" not in data
 
 
 @pytest.mark.unit
@@ -155,7 +169,7 @@ def test_an_invisible_market_report_through_the_graph(tmp_path, value):
     model.report_for = {po.TOOL: value}
     _, record, _ = sample.run(tmp_path, "complete", model)
     assert record["complete"] is False and "target_price" not in record.as_dict()
-    assert "empty_report:market" in record["incomplete_reasons"]
+    assert broken(value, "market") in record["incomplete_reasons"]
 
 
 @pytest.mark.unit
@@ -163,7 +177,8 @@ def test_a_visible_html_market_report_through_the_graph(tmp_path):
     model = sample.model_for(sample.SCENARIOS["complete"])
     model.report_for = {po.TOOL: "<p>Close 100.5, trend up.</p>\n\n| Metric | Value |\n|---|---|\n| RSI | 55 |"}
     _, record, _ = sample.run(tmp_path, "complete", model)
-    assert record["complete"] is True and record["target_price"] == 120.0
+    assert record["complete"] is False and "target_price" not in record.as_dict()
+    assert record["incomplete_reasons"] == ["raw_html_in_report:market"]
 
 
 @pytest.mark.unit
@@ -172,11 +187,11 @@ def test_an_invisible_structured_narrative_through_the_graph(tmp_path, monkeypat
         "executive_summary": "<!DOCTYPE html><html><body></body></html>",
         "investment_thesis": '<span title="price > target"></span>'}))
     _, record, _ = sample.run(tmp_path, "complete")
-    assert record["complete"] is False and "empty_report:final_trade_decision" in record["incomplete_reasons"]
+    assert record["complete"] is False and "raw_html_in_report:final_trade_decision" in record["incomplete_reasons"]
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("value", EMPTY_DOCUMENTS + VISIBLE_DOCUMENTS + ["<br />", "1.", "---"])
+@pytest.mark.parametrize("value", EMPTY_DOCUMENTS + VISIBLE_DOCUMENTS + HTML_DOCUMENTS + ["<br />", "1.", "---"])
 def test_the_content_rule_uses_the_reports_renderer(value):
     # The content rule tokenizes with the report's configuration, raw HTML on (trada-0010).
     from tradingagents.report_html import _markdown

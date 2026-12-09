@@ -20,7 +20,6 @@ import re
 import unicodedata
 from datetime import date, timedelta
 from functools import lru_cache
-from html.parser import HTMLParser
 from typing import Any
 
 from pydantic import Field, PrivateAttr, field_validator, model_validator
@@ -72,36 +71,10 @@ def clean_field_value(value: str) -> str:
     return value.strip().strip("*").strip()
 
 
-class _HtmlToken(HTMLParser):
-    """The tags and text of 1 raw HTML token, read on its own.
-
-    Each event is ``("start", tag)``, ``("end", tag)`` or ``("data", text)``.
-    Comments, declarations and processing instructions give no event.
-    """
-
-    def __init__(self) -> None:
-        super().__init__(convert_charrefs=True)
-        self.events: list[tuple[str, str]] = []
-
-    def handle_starttag(self, tag, attrs):
-        self.events.append(("start", tag))
-
-    def handle_endtag(self, tag):
-        self.events.append(("end", tag))
-
-    def handle_data(self, data):
-        self.events.append(("data", data))
-
-
-def _html_events(content: str) -> list[tuple[str, str]]:
-    parser = _HtmlToken()
-    parser.feed(content)
-    parser.close()
-    return parser.events
-
-
-_HIDDEN = {"script", "style", "template"}
 _CODE_TOKENS = {"code_inline", "fence", "code_block"}
+_HTML_TOKENS = {"html_inline", "html_block"}
+# The only raw HTML a report can hold: a line break or a rule, in any letter case.
+_ALLOWED_HTML = re.compile(r"^<(?:br|hr)\s*/?>$", re.I)
 
 
 @lru_cache(maxsize=1)
@@ -115,41 +88,45 @@ def _tokenizer():
     return md
 
 
-def _tokens(tokens):
-    for token in tokens:
-        yield token
-        if token.children:
-            yield from _tokens(token.children)
+def _tokens(value: str):
+    def walk(tokens):
+        for token in tokens:
+            yield token
+            if token.children:
+                yield from walk(token.children)
+    return walk(_tokenizer().parse(value))
+
+
+def has_raw_html(value: Any) -> bool:
+    """Whether a field holds raw HTML: an HTML token that is not ``<br>`` or ``<hr>``.
+
+    Reports and plans are plain Markdown. Tags, comments and declarations are
+    raw HTML. HTML shown as code (inline, fenced or indented) and escaped text
+    (``&lt;b&gt;``) are not.
+    """
+    if not isinstance(value, str) or "<" not in value:
+        return False
+    return any(t.type in _HTML_TOKENS and not _allowed_html(t.content) for t in _tokens(value))
+
+
+def _allowed_html(content: str) -> bool:
+    # An HTML block runs to a blank line: every line of it must be an allowed tag.
+    lines = [line.strip() for line in content.splitlines() if line.strip()]
+    return bool(lines) and all(_ALLOWED_HTML.match(line) for line in lines)
 
 
 def visible_text(value: Any) -> str:
     """The text a reader sees in a field, exactly as written, white space collapsed.
 
-    The field is read as Markdown tokens in document order. Raw HTML is read as
-    HTML, 1 token at a time: a ``template``, ``script`` or ``style`` element
-    hides everything up to its end tag, also across inline Markdown and code.
-    Comments and tags give no text. Plain text never becomes a tag. Text the
-    renderer shows as code is visible as it is. The pieces are joined with
+    The field is read as Markdown tokens in document order: text (character
+    references decoded) and code as it is. Raw HTML tokens give no text; a field
+    with raw HTML is broken (``has_raw_html``). The pieces are joined with
     spaces, as the rendered text nodes were.
     """
     if not isinstance(value, str) or not value.strip():
         return ""
-    parts: list[str] = []
-    hidden = 0
-    for token in _tokens(_tokenizer().parse(value)):
-        if token.type in ("html_inline", "html_block"):
-            for kind, item in _html_events(token.content):
-                if kind == "data":
-                    if not hidden:
-                        parts.append(item)
-                elif item in _HIDDEN:
-                    hidden = hidden + 1 if kind == "start" else max(0, hidden - 1)
-        elif hidden:
-            continue
-        elif token.type == "text":
-            parts.append(html.unescape(token.content))
-        elif token.type in _CODE_TOKENS:
-            parts.append(token.content)
+    parts = [html.unescape(t.content) if t.type == "text" else t.content
+             for t in _tokens(value) if t.type == "text" or t.type in _CODE_TOKENS]
     return " ".join(" ".join(parts).split())
 
 

@@ -221,18 +221,23 @@ def test_visible_words_have_content(value):
     assert f.has_content(value)
 
 
+def broken(value, name):
+    """The reason of an unusable field: raw HTML (trada-0010) before an empty field."""
+    return f"raw_html_in_report:{name}" if f.has_raw_html(value) else f"empty_report:{name}"
+
+
 @pytest.mark.unit
 @pytest.mark.parametrize("value", MARKUP_ONLY)
 def test_a_markup_only_market_report_is_empty(value):
     data = build(ds.state(market_report=value))
-    assert "empty_report:market" in data["incomplete_reasons"] and "target_price" not in data
+    assert broken(value, "market") in data["incomplete_reasons"] and "target_price" not in data
 
 
 @pytest.mark.unit
 @pytest.mark.parametrize("summary, thesis", [("<br>", "<hr>"), ("<br />", "<p></p>"), ("1.", "<p></p>")])
 def test_a_markup_only_structured_narrative_is_empty(summary, thesis):
     data = build(ds.state(fields={"executive_summary": summary, "investment_thesis": thesis}))
-    assert "empty_report:final_trade_decision" in data["incomplete_reasons"] and "target_price" not in data
+    assert broken(thesis, "final_trade_decision") in data["incomplete_reasons"] and "target_price" not in data
 
 
 @pytest.mark.unit
@@ -248,7 +253,7 @@ def test_a_markup_only_structured_narrative_through_the_graph(tmp_path, monkeypa
 def test_a_markup_only_free_text_hold_is_empty():
     text = "<br />\n\n**Rating**: Hold\n\n<p></p>\n\n" + sample.block(target="not provided")
     data = build(text_state(text))
-    assert data["action"] == "hold" and "empty_report:final_trade_decision" in data["incomplete_reasons"]
+    assert data["action"] == "hold" and "raw_html_in_report:final_trade_decision" in data["incomplete_reasons"]
 
 
 @pytest.mark.unit
@@ -256,7 +261,7 @@ def test_markup_only_plans_are_empty():
     final = ds.state(investment_plan="**Recommendation**: Buy\n\n**Rationale**: <br>\n\n**Strategic Actions**: <p></p>",
                      trader_investment_plan="<br />\n<hr>")
     reasons = build(final)["incomplete_reasons"]
-    assert "empty_report:investment_plan" in reasons and "empty_report:trader_investment_plan" in reasons
+    assert "raw_html_in_report:investment_plan" in reasons and "empty_report:trader_investment_plan" in reasons
 
 
 # Item 4: capture id.

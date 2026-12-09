@@ -38,6 +38,7 @@ from tradingagents.dataflows.supported_securities import instrument_object, inst
 from tradingagents.decision.fields import (
     fields_from_text,
     has_content,
+    has_raw_html,
     manager_rating,
     normalize_fields,
     rendered_rating,
@@ -59,6 +60,7 @@ REASON_ORDER = (
     "no_rating", "unstructured_manager_answer", "missing_typed_rating", "instrument_identity_unproven", "instrument_not_supported", "evidence_reference_mismatch",
     "price_basis_unproven", "missing_target_price", "missing_confidence", "missing_horizon_days",
     "target_inconsistent_with_action", *(f"empty_report:{n}" for n in EMPTY_REPORT_NAMES),
+    *(f"raw_html_in_report:{n}" for n in EMPTY_REPORT_NAMES),
     "analyst_selection_unknown",
 )
 _NUMERIC = ("target_price", "confidence", "horizon_days")
@@ -348,20 +350,28 @@ def _decision_ok(text: Any, fields_source: str | None, empty_fields: list) -> bo
 
 
 def empty_reports(state: dict, required_analysts: list[str], fields_source, empty_fields) -> list[str]:
-    reasons = []
+    """The reasons of the required reports: ``raw_html_in_report`` or ``empty_report``.
+
+    Reports and plans are plain Markdown. A required field with raw HTML is
+    broken, whatever else it holds; it gets only the raw HTML reason.
+    """
+    checks = []
     for key in ("market", "social", "news", "fundamentals"):
-        if key not in required_analysts:
-            continue
-        name, state_key = ANALYST_REPORTS[key]
-        ok = _sentiment_ok(state.get(state_key)) if key == "social" else has_content(state.get(state_key))
-        if not ok:
+        if key in required_analysts:
+            name, state_key = ANALYST_REPORTS[key]
+            checks.append((name, state_key, _sentiment_ok if key == "social" else has_content))
+    checks += [
+        ("investment_plan", "investment_plan",
+         lambda t: _plan_ok(t, "Rationale", ("Rationale", "Strategic Actions"))),
+        ("trader_investment_plan", "trader_investment_plan", lambda t: _plan_ok(t, "Reasoning", ("Reasoning",))),
+        ("final_trade_decision", "final_trade_decision", lambda t: _decision_ok(t, fields_source, empty_fields)),
+    ]
+    reasons = []
+    for name, state_key, ok in checks:
+        if has_raw_html(state.get(state_key)):
+            reasons.append(f"raw_html_in_report:{name}")
+        elif not ok(state.get(state_key)):
             reasons.append(f"empty_report:{name}")
-    if not _plan_ok(state.get("investment_plan"), "Rationale", ("Rationale", "Strategic Actions")):
-        reasons.append("empty_report:investment_plan")
-    if not _plan_ok(state.get("trader_investment_plan"), "Reasoning", ("Reasoning",)):
-        reasons.append("empty_report:trader_investment_plan")
-    if not _decision_ok(state.get("final_trade_decision"), fields_source, empty_fields):
-        reasons.append("empty_report:final_trade_decision")
     return reasons
 
 
@@ -764,6 +774,12 @@ def check_producer_rules(data: Any) -> None:
                 and isinstance(selected, list) and "market" in selected
                 and isinstance(run_analysts, list) and "market" in run_analysts):
             defects.append("a complete buy or sell needs the market analyst and its report")
+
+    # 7a. Plain Markdown: a complete record holds no raw HTML in its reports or decision text.
+    if get("complete") is True:
+        reports = get("analyst_reports")
+        if any(has_raw_html(v) for v in (*(reports.values() if isinstance(reports, dict) else ()), text)):
+            defects.append("a complete record cannot hold raw HTML in a report or decision_text")
 
     # 8. Hold.
     if action == "hold" and "target_price" in data:
