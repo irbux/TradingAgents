@@ -9,6 +9,7 @@ from tradingagents.agents.structured import (
     bind_structured,
     invoke_structured_or_freetext,
 )
+from tradingagents.decision.prompts import PLAIN_MARKDOWN
 
 
 def create_research_manager(llm):
@@ -48,7 +49,7 @@ Write these sections, in this order, starting with the recommendation on its own
 - **Rationale**: which arguments decided it
 - **Strategic Actions**: concrete steps for the trader, sized against a standard allocation
 
-{NO_EXTERNAL_TOOLS}""" + get_language_instruction()
+{NO_EXTERNAL_TOOLS}""" + get_language_instruction() + PLAIN_MARKDOWN
 
         investment_plan = invoke_structured_or_freetext(
             structured_llm,

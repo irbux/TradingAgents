@@ -14,12 +14,12 @@ BichengWang/TradingAgents#79 (``cli/report_fields.py``).
 
 from __future__ import annotations
 
+import html
 import math
 import re
 import unicodedata
 from datetime import date, timedelta
 from functools import lru_cache
-from html.parser import HTMLParser
 from typing import Any
 
 from pydantic import Field, PrivateAttr, field_validator, model_validator
@@ -71,76 +71,54 @@ def clean_field_value(value: str) -> str:
     return value.strip().strip("*").strip()
 
 
-class _TextNodes(HTMLParser):
-    """The text nodes of an HTML document: no attributes, comments, declarations,
-    processing instructions, or ``script``, ``style`` and ``template`` content.
-
-    Each part is ``(text, is_code)``: text inside ``code`` or ``pre`` is code.
-    """
-
-    _HIDDEN = {"script", "style", "template"}
-    _CODE = {"code", "pre"}
-
-    def __init__(self) -> None:
-        super().__init__(convert_charrefs=True)
-        self.parts: list[tuple[str, bool]] = []
-        self._hidden = 0
-        self._code = 0
-
-    def handle_starttag(self, tag, attrs):
-        if tag in self._HIDDEN:
-            self._hidden += 1
-        elif tag in self._CODE:
-            self._code += 1
-
-    def handle_endtag(self, tag):
-        if tag in self._HIDDEN and self._hidden:
-            self._hidden -= 1
-        elif tag in self._CODE and self._code:
-            self._code -= 1
-
-    def handle_data(self, data):
-        if not self._hidden:
-            self.parts.append((data, self._code > 0))
-
-
-def _text_nodes(markup: str) -> list[tuple[str, bool]]:
-    parser = _TextNodes()
-    parser.feed(markup)
-    parser.close()
-    return parser.parts
-
-
-def _raw_html_text(text: str) -> str:
-    """Text that the renderer passed through as raw HTML, read as HTML until it does not change."""
-    for _ in range(4):
-        again = " ".join(part for part, _ in _text_nodes(text))
-        if again == text:
-            break
-        text = again
-    return text
+_CODE_TOKENS = {"code_inline", "fence", "code_block"}
+_HTML_TOKENS = {"html_inline", "html_block"}
 
 
 @lru_cache(maxsize=1)
-def _renderer():
-    # The report's own Markdown renderer and configuration (tradingagents/report_html.py).
+def _tokenizer():
+    # The report's Markdown configuration (tradingagents/report_html.py), with raw
+    # HTML on: raw HTML becomes its own html_inline and html_block tokens.
     from tradingagents.report_html import _markdown
 
-    return _markdown()
+    md = _markdown()
+    md.options["html"] = True
+    return md
+
+
+def _tokens(value: str):
+    def walk(tokens):
+        for token in tokens:
+            yield token
+            if token.children:
+                yield from walk(token.children)
+    return walk(_tokenizer().parse(value))
+
+
+def has_raw_html(value: Any) -> bool:
+    """Whether a field holds raw HTML: any ``html_inline`` or ``html_block`` token.
+
+    Reports and plans are plain Markdown. Every tag (``<br>`` and ``<hr>``
+    included), comment and declaration is raw HTML. HTML shown as code (inline, fenced or indented) and escaped text
+    (``&lt;b&gt;``) are not.
+    """
+    if not isinstance(value, str) or "<" not in value:
+        return False
+    return any(t.type in _HTML_TOKENS for t in _tokens(value))
 
 
 def visible_text(value: Any) -> str:
     """The text a reader sees in a field, exactly as written, white space collapsed.
 
-    The field is rendered once with the report's Markdown renderer and its text
-    nodes are read with an HTML parser. Text the renderer shows as code is
-    visible as it is. Other text can be raw HTML that the renderer passed
-    through as text; it is read as HTML (hidden elements, comments and tags
-    give no text).
+    The field is read as Markdown tokens in document order: text (character
+    references decoded) and code as it is. Raw HTML tokens give no text; a field
+    with raw HTML is broken (``has_raw_html``). The pieces are joined with
+    spaces, as the rendered text nodes were.
     """
     if not isinstance(value, str) or not value.strip():
         return ""
-    parts = [text if is_code else _raw_html_text(text) for text, is_code in _text_nodes(_renderer().render(value))]
+    parts = [html.unescape(t.content) if t.type == "text" else t.content
+             for t in _tokens(value) if t.type == "text" or t.type in _CODE_TOKENS]
     return " ".join(" ".join(parts).split())
 
 
