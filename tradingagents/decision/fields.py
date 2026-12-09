@@ -14,11 +14,12 @@ BichengWang/TradingAgents#79 (``cli/report_fields.py``).
 
 from __future__ import annotations
 
-import html
 import math
 import re
 import unicodedata
 from datetime import date, timedelta
+from functools import lru_cache
+from html.parser import HTMLParser
 from typing import Any
 
 from pydantic import Field, PrivateAttr, field_validator, model_validator
@@ -70,31 +71,71 @@ def clean_field_value(value: str) -> str:
     return value.strip().strip("*").strip()
 
 
-_HTML_TAG = re.compile(r"<!--.*?-->|</?[A-Za-z][^<>]*>", re.S)
-_LIST_MARKER = re.compile(r"^\s*(?:[-+*\u2022]|\d{1,9}[.)]|[A-Za-z][.)])(?=\s|$)", re.M)
-_RULE_LINE = re.compile(r"^\s*(?:[-*_=~]\s*){3,}$|^\s*\|?[\s:|-]*\|[\s:|-]*$", re.M)
+class _TextNodes(HTMLParser):
+    """The text nodes of an HTML document: no attributes, comments, declarations,
+    processing instructions, or ``script`` and ``style`` content."""
+
+    _HIDDEN = {"script", "style"}
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.parts: list[str] = []
+        self._hidden = 0
+
+    def handle_starttag(self, tag, attrs):
+        if tag in self._HIDDEN:
+            self._hidden += 1
+
+    def handle_endtag(self, tag):
+        if tag in self._HIDDEN and self._hidden:
+            self._hidden -= 1
+
+    def handle_data(self, data):
+        if not self._hidden:
+            self.parts.append(data)
+
+
+def _text_nodes(markup: str) -> str:
+    parser = _TextNodes()
+    parser.feed(markup)
+    parser.close()
+    return " ".join(parser.parts)
+
+
+@lru_cache(maxsize=1)
+def _renderer():
+    # The report's own Markdown renderer and configuration (tradingagents/report_html.py).
+    from tradingagents.report_html import _markdown
+
+    return _markdown()
 
 
 def visible_text(value: Any) -> str:
-    """The text a reader sees: HTML tags, entities and Markdown marks removed, white space collapsed."""
-    if not isinstance(value, str):
+    """The text a reader sees in a field, white space collapsed.
+
+    The field is rendered with the report's Markdown renderer; the text nodes of
+    the rendered HTML are read with an HTML parser. Raw HTML in the field is
+    passed through as text by that renderer, so the text nodes are read as HTML
+    again until nothing changes.
+    """
+    if not isinstance(value, str) or not value.strip():
         return ""
-    text = _HTML_TAG.sub(" ", value)
-    text = _HTML_TAG.sub(" ", html.unescape(text))
-    text = _RULE_LINE.sub(" ", text)
-    text = _LIST_MARKER.sub(" ", text)
-    text = re.sub(r"[*_`#>|~\u00a0\u200b]", " ", text)
+    text = _text_nodes(_renderer().render(value))
+    for _ in range(4):
+        again = _text_nodes(text)
+        if again == text:
+            break
+        text = again
     return " ".join(text.split())
 
 
 def has_content(value: Any) -> bool:
-    """Not empty and not a placeholder in its visible text.
+    """Whether a reader can see text in the field: a letter or digit in its visible text.
 
-    Markup only (``---``, ``<br />``, ``<p></p>``, an empty list item ``1.``)
-    has no visible letter or digit and so no content.
+    A placeholder of the PR #79 list ("n/a", "not provided") is not content.
     """
-    text = visible_text(value).rstrip(".").strip().lower()
-    return any(c.isalnum() for c in text) and text not in EMPTY_VALUES
+    text = visible_text(value)
+    return any(c.isalnum() for c in text) and text.rstrip(".").strip().lower() not in EMPTY_VALUES
 
 
 # ---------------------------------------------------------------------------

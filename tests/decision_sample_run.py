@@ -124,10 +124,12 @@ class ScriptedModel(BaseChatModel):
     # for a tool-bound call and ``text`` otherwise. ``fail_when(kind, messages)``
     # raises once when it returns True;
     # ``on_call(kind, messages)`` runs before each answer; a tool-bound model
-    # whose tools include a name in ``empty_for`` writes an empty report.
+    # whose tools include a name in ``empty_for`` writes an empty report; one
+    # whose tools include a key of ``report_for`` writes that report.
     fail_when: Any = None
     on_call: Any = None
     empty_for: tuple = ()
+    report_for: dict = Field(default_factory=dict)
     failed: list = Field(default_factory=list)
 
     @property
@@ -161,7 +163,8 @@ class ScriptedModel(BaseChatModel):
         self._count("analyst" if self.tools else "text", messages)
         calls = self.tool_calls_for(messages) if self.tools and not isinstance(messages[-1], ToolMessage) else []
         empty = any(t.name in self.empty_for for t in self.tools)
-        message = AIMessage(content="", tool_calls=calls) if calls else AIMessage(content="" if empty else FREE_TEXT)
+        report = next((self.report_for[t.name] for t in self.tools if t.name in self.report_for), FREE_TEXT)
+        message = AIMessage(content="", tool_calls=calls) if calls else AIMessage(content="" if empty else report)
         return ChatResult(generations=[ChatGeneration(message=message)])
 
 

@@ -75,7 +75,10 @@ def test_a_saved_buy_rebuilt_from_text_without_observation():
     final = ds.state(fields={"price_target": 100.0, "current_price": 90.0})
     del final["decision_fields"], final["price_observation"]
     data = build(final).as_dict()
-    assert data["complete"] is False and "evidence_reference_mismatch" in data["incomplete_reasons"]
+    # Fix round 4: the text never gives the direction; its rating is a diagnostic.
+    assert (data["rating"], data["action"], data["complete"]) == ("REVIEW", "hold", False)
+    assert "unstructured_manager_answer" in data["incomplete_reasons"]
+    assert data["diagnostics"]["text_rating"] == "Overweight"
     assert "target_price" not in data and "price_observation" not in data
     assert data["diagnostics"]["model_current_price"] == 90.0
     assert data["diagnostics"]["unverified_target_price"] == 100.0
@@ -245,10 +248,14 @@ def test_a_present_but_unknown_rating_is_review(stored):
 
 
 @pytest.mark.unit
-def test_an_absent_rating_key_reads_the_prose():
+def test_an_absent_rating_key_never_reads_the_prose():
+    """Fix round 4: a structured state without its typed rating has no direction."""
     final = ds.state("Hold")
     del final["final_rating"]
-    assert build(final).as_dict()["rating"] == "Hold"
+    data = build(final).as_dict()
+    assert (data["rating"], data["complete"]) == ("REVIEW", False)
+    assert "missing_typed_rating" in data["incomplete_reasons"]
+    assert data["diagnostics"]["text_rating"] == "Hold"
 
 
 @pytest.mark.unit

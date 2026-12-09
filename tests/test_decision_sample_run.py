@@ -37,7 +37,7 @@ EXPECTED = {
     "inconsistent-target": ("buy", False, ["target_inconsistent_with_action"]),
     "complete-buy": ("buy", True, []),
     "complete-sell": ("sell", True, []),
-    "free-text": ("buy", False, ["unstructured_manager_answer"]),
+    "free-text": ("hold", False, ["no_rating", "unstructured_manager_answer"]),
     "no-observation": ("buy", False, ["evidence_reference_mismatch"]),
     "provisional": ("buy", False, ["evidence_reference_mismatch"]),
     "historical": ("buy", False, ["price_basis_unproven"]),
@@ -132,11 +132,12 @@ def test_a_complete_run(tmp_path, scenario, source):
 
 @pytest.mark.unit
 def test_a_free_text_run_is_incomplete(tmp_path):
-    """Owner decision 2026-12-08: a free-text buy is never complete and has no target."""
+    """Owner decision 2026-12-08: a free-text answer is never complete and never gives a direction."""
     state, record, _ = sample.run(tmp_path, "free-text")
     data = record.as_dict()
-    assert (data["action"], data["complete"]) == ("buy", False)
-    assert data["incomplete_reasons"] == ["unstructured_manager_answer"] and "target_price" not in data
+    assert (data["rating"], data["action"], data["complete"]) == ("REVIEW", "hold", False)
+    assert data["incomplete_reasons"] == ["no_rating", "unstructured_manager_answer"] and "target_price" not in data
+    assert data["diagnostics"]["text_rating"] == "Overweight"
     assert data["diagnostics"]["source"] == "free_text" and data["diagnostics"]["unverified_target_price"] == 120.0
     assert data["confidence"] == 0.7 and data["horizon_days"] == 90
     assert state["decision_fields"]["retried"] is False

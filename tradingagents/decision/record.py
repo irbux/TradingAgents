@@ -56,7 +56,7 @@ ACTION_BY_RATING = {"Buy": "buy", "Overweight": "buy", "Hold": "hold", "Underwei
 EMPTY_REPORT_NAMES = ("market", "sentiment", "news", "fundamentals", "investment_plan",
                       "trader_investment_plan", "final_trade_decision")
 REASON_ORDER = (
-    "no_rating", "unstructured_manager_answer", "instrument_identity_unproven", "instrument_not_supported", "evidence_reference_mismatch",
+    "no_rating", "unstructured_manager_answer", "missing_typed_rating", "instrument_identity_unproven", "instrument_not_supported", "evidence_reference_mismatch",
     "price_basis_unproven", "missing_target_price", "missing_confidence", "missing_horizon_days",
     "target_inconsistent_with_action", *(f"empty_report:{n}" for n in EMPTY_REPORT_NAMES),
     "analyst_selection_unknown",
@@ -453,15 +453,14 @@ def build_decision_record(
         meta["source"] = "decision_text"
     structured = meta["source"] == "structured"
 
-    # 3. Rating: the typed rating; its rendering is the first line of a structured text.
-    text_rating = rendered_rating(text) if structured else manager_rating(text)
-    if "final_rating" in state:
-        stored_rating = state["final_rating"]
-        rating = stored_rating if stored_rating in RATINGS_5_TIER else RATING_REVIEW
-    else:
-        stored_rating = None
-        rating = manager_rating(text)
+    # 3. Rating (owner decision 2026-12-08): only the stored, recognized typed rating of a
+    # structured answer gives a direction. The text never does; its rating is a diagnostic.
+    stored_rating = state.get("final_rating")
+    typed_rating = stored_rating if structured and stored_rating in RATINGS_5_TIER else None
+    rating = typed_rating or RATING_REVIEW
     action = action_for(rating)
+    # The structured rendering states the typed rating on its first line.
+    text_rating = rendered_rating(text) if structured else RATING_REVIEW
 
     fields = resolve_horizon(fields, trade_day)
     typed = {name: fields[name] for name in _NUMERIC} if structured else dict.fromkeys(_NUMERIC)
@@ -503,6 +502,12 @@ def build_decision_record(
 
     # 9. Reasons and target.
     reasons: list[str] = []
+    # Owner decision 2026-12-08: every answer that is not a typed structured one is
+    # incomplete, a Hold included; a structured answer needs its typed rating.
+    if not structured:
+        reasons.append("unstructured_manager_answer")
+    elif typed_rating is None:
+        reasons.append("missing_typed_rating")
     if rating not in RATINGS_5_TIER or (action == "hold" and text_rating != rating):
         reasons.append("no_rating")
     if status in ("alias_conflict", "asset_type_not_stock"):
@@ -511,9 +516,6 @@ def build_decision_record(
     if action in ("buy", "sell"):
         if status == "not_supported":
             reasons.append("instrument_not_supported")
-        if not structured:
-            # Owner decision 2026-12-08: free text never gives a complete buy or sell.
-            reasons.append("unstructured_manager_answer")
         reasons += reasons_for(codes)
         reasons += [f"missing_{name}" for name in _NUMERIC
                     if fields[name] is None or (structured and typed[name] is None)]
@@ -577,6 +579,7 @@ def build_decision_record(
             "horizon_raw": fields["horizon_raw"],
             "horizon_days_source": fields["horizon_days_source"],
             "stored_rating": str(stored_rating)[:40] if stored_rating is not None else None,
+            "text_rating": manager_rating(text),
             "dropped_settings": dropped or None,
             "run_analysts": run_analysts if not selection_unknown else None,
         },
@@ -679,14 +682,14 @@ def check_producer_rules(data: Any) -> None:
         defects.append("action is not the map value of rating")
     diagnostics = get("diagnostics") if isinstance(get("diagnostics"), dict) else {}
     structured = diagnostics.get("source") == "structured"
-    text_rating = rendered_rating(text) if structured else manager_rating(text)
-    if get("complete") is True and (rating not in RATINGS_5_TIER or text_rating != rating):
+    # The direction comes only from the typed rating; the text never supplies it.
+    if ("target_price" in data or get("complete") is True) and not structured:
+        defects.append("a complete record or a target needs a structured manager answer")
+    rendered = rendered_rating(text) if structured else RATING_REVIEW
+    if get("complete") is True and (rating not in RATINGS_5_TIER or rendered != rating):
         defects.append("a complete record needs its rating in decision_text")
-    if "target_price" in data and text_rating != rating:
+    if "target_price" in data and rendered != rating:
         defects.append("a record with a target needs its rating in decision_text")
-    if (("target_price" in data or get("complete") is True) and action in ("buy", "sell")
-            and not structured):
-        defects.append("a complete buy or sell or a target needs a structured manager answer")
 
     # 4. Manager fields, from the field block of decision_text.
     block = resolve_horizon(fields_from_text(text), trade_day) if trade_day else None
