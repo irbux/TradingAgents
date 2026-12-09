@@ -14,6 +14,7 @@ BichengWang/TradingAgents#79 (``cli/report_fields.py``).
 
 from __future__ import annotations
 
+import html
 import math
 import re
 import unicodedata
@@ -69,15 +70,30 @@ def clean_field_value(value: str) -> str:
     return value.strip().strip("*").strip()
 
 
-def has_content(value: Any) -> bool:
-    """Not empty and not a placeholder, after white space and Markdown marks are removed.
+_HTML_TAG = re.compile(r"<!--.*?-->|</?[A-Za-z][^<>]*>", re.S)
+_LIST_MARKER = re.compile(r"^\s*(?:[-+*\u2022]|\d{1,9}[.)]|[A-Za-z][.)])(?=\s|$)", re.M)
+_RULE_LINE = re.compile(r"^\s*(?:[-*_=~]\s*){3,}$|^\s*\|?[\s:|-]*\|[\s:|-]*$", re.M)
 
-    A text of markup only (``---``, ``***``, ``| |``) has no letter or digit
-    and so no content.
-    """
+
+def visible_text(value: Any) -> str:
+    """The text a reader sees: HTML tags, entities and Markdown marks removed, white space collapsed."""
     if not isinstance(value, str):
-        return False
-    text = " ".join(re.sub(r"[*_`#>]", "", value).split()).rstrip(".").strip().lower()
+        return ""
+    text = _HTML_TAG.sub(" ", value)
+    text = _HTML_TAG.sub(" ", html.unescape(text))
+    text = _RULE_LINE.sub(" ", text)
+    text = _LIST_MARKER.sub(" ", text)
+    text = re.sub(r"[*_`#>|~\u00a0\u200b]", " ", text)
+    return " ".join(text.split())
+
+
+def has_content(value: Any) -> bool:
+    """Not empty and not a placeholder in its visible text.
+
+    Markup only (``---``, ``<br />``, ``<p></p>``, an empty list item ``1.``)
+    has no visible letter or digit and so no content.
+    """
+    text = visible_text(value).rstrip(".").strip().lower()
     return any(c.isalnum() for c in text) and text not in EMPTY_VALUES
 
 
@@ -140,8 +156,8 @@ def parse_confidence(value: Any) -> float | None:
     return parse_confidence_detail(value)[0]
 
 
-_DAYS_TEXT = re.compile(r"^(\d+)(?:\s?(?:calendar\s)?days?)?$", re.I)
-_SESSIONS_TEXT = re.compile(r"^(\d+)\s?(?:trading days?|business days?|sessions?)$", re.I)
+_DAYS_TEXT = re.compile(r"^(\d{1,9})(?:\s?(?:calendar\s)?days?)?$", re.I)
+_SESSIONS_TEXT = re.compile(r"^(\d{1,9})\s?(?:trading days?|business days?|sessions?)$", re.I)
 
 
 def parse_horizon(value: Any) -> tuple[int | None, int | None]:
@@ -170,7 +186,7 @@ def parse_horizon_days(value: Any) -> int | None:
 
 
 _TIME_HORIZON = re.compile(
-    r"^(\d+)(?:\s?(?:-|–|—|to)\s?(\d+))?\s?(day|week|month|quarter|year)s?$", re.I)
+    r"^(\d{1,9})(?:\s?(?:-|–|—|to)\s?(\d{1,9}))?\s?(day|week|month|quarter|year)s?$", re.I)
 
 
 def horizon_from_time_horizon(text: Any) -> tuple[int | None, int | None]:
@@ -236,28 +252,79 @@ def _raw_text(value: Any) -> str | None:
 # The manager's own rating
 # ---------------------------------------------------------------------------
 
+_FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})")
+
+
+def document_lines(text: str) -> list[tuple[str, bool]]:
+    """``(line, quoted)`` for each line; quoted lines are not the author's own text.
+
+    A line is quoted inside a fenced code block (an unclosed fence runs to the
+    end), as an indented code line (4 spaces or a tab), or as a block quote (``>``).
+    """
+    result, fence = [], None
+    for line in text.splitlines():
+        m = _FENCE.match(line)
+        if fence is not None:
+            result.append((line, True))
+            if m and m.group(1)[0] == fence[0] and len(m.group(1)) >= len(fence) \
+                    and not line.strip().strip(fence[0]):
+                fence = None
+            continue
+        if m:
+            fence = m.group(1)
+            result.append((line, True))
+            continue
+        quoted = line.startswith(("    ", "\t")) or line.lstrip().startswith(">")
+        result.append((line, quoted))
+    return result
+
+
 _OWN_RATING_LINE = re.compile(
-    r"^\s*(?:(?:[-+*\u2022]|\d+[.)])\s+)?[\s*_#]*"
-    r"(?:(?:final|our|overall|my|recommended)\s+)*rating[\s*_]*[:\-\u2010-\u2015][\s*_]*"
-    r"(?P<value>[^\s*_.,;:()]*)", re.IGNORECASE)
+    r"^ {0,3}(?:(?:[-+*\u2022]|\d+[.)])\s+)?[\s*_#]*"
+    r"(?:(?:final|our|overall|my|recommended|revised|updated|new|current|adjusted|amended)\s+)*"
+    r"rating[\s*_]*[:\-\u2010-\u2015](?P<value>.*)$", re.IGNORECASE)
 _RATINGS = {r.lower(): r for r in RATINGS_5_TIER}
+
+
+def _rating_value(value: str) -> str:
+    """One whole recognized rating, or ``REVIEW`` ("Buy or Sell", "Unrated", "N/A")."""
+    text = visible_text(value).strip().rstrip(".").strip()
+    return _RATINGS.get(text.lower(), RATING_REVIEW)
 
 
 def manager_rating(text: Any) -> str:
     """The rating the decision text gives as its own, or ``REVIEW``.
 
-    Only the manager's own rating lines count ("**Rating**: X", "Final Rating: X").
-    Every such line must name the same one of the 5 ratings. No such line, an
-    abstention or an unknown value ("Unrated", "N/A") gives ``REVIEW``. A label
-    of someone else ("consensus rating: Buy") is never read.
+    Only the manager's own rating lines count ("**Rating**: X", "Final Rating: X",
+    "Revised Rating: X"), outside fenced, indented and block-quoted text. Each
+    such line must hold one whole recognized value, and all must agree. No such
+    line, an abstention, an unknown value or a choice ("Buy or Sell") gives
+    ``REVIEW``. A label of someone else ("consensus rating: Buy") is never read.
+    It is used for free-text answers, diagnostics and a Hold; a free-text answer
+    never gives a complete buy or sell.
     """
     if not isinstance(text, str):
         return RATING_REVIEW
     found = set()
-    for line in unicodedata.normalize("NFKC", text).splitlines():
-        if m := _OWN_RATING_LINE.match(line):
-            found.add(_RATINGS.get(m.group("value").lower(), RATING_REVIEW))
+    for line, quoted in document_lines(unicodedata.normalize("NFKC", text)):
+        if not quoted and (m := _OWN_RATING_LINE.match(line)):
+            found.add(_rating_value(m.group("value")))
     return found.pop() if len(found) == 1 else RATING_REVIEW
+
+
+_RENDERED_RATING = re.compile(r"^\*\*Rating\*\*: (?P<value>[^\n]*)$")
+
+
+def rendered_rating(text: Any) -> str:
+    """The rating of a structured rendering: its first line, ``**Rating**: X``, else ``REVIEW``.
+
+    ``render_pm_decision`` writes the typed rating on the first line. Quoted
+    ratings later in the summary or thesis are not read.
+    """
+    if not isinstance(text, str) or not text:
+        return RATING_REVIEW
+    m = _RENDERED_RATING.match(text.split("\n", 1)[0])
+    return _RATINGS.get(m.group("value").strip().lower(), RATING_REVIEW) if m else RATING_REVIEW
 
 
 # ---------------------------------------------------------------------------
@@ -376,21 +443,29 @@ _HEADING = re.compile(r"^#{1,6}\s*Decision Fields$", re.I)
 _BLOCK_LINE = re.compile(r"^(?:[-*+]\s+)?(?:\*\*)?([A-Za-z ]+?)(?:\*\*)?\s*:\s*(?:\*\*)?(.*?)(?:\*\*)?$")
 
 
+def visible_heading(line: str) -> str:
+    return line.strip().lstrip(">").strip().strip("`~").strip()
+
+
 def read_field_block(text: Any) -> tuple[str, dict]:
     """``(status, {label: value})``; status is ``ok``, ``absent``, ``multiple`` or ``invalid``."""
     if not isinstance(text, str):
         return "absent", {}
-    lines = text.splitlines()
-    starts = [i for i, line in enumerate(lines) if _HEADING.match(line.strip())]
+    lines = document_lines(text)
+    if any(quoted and _HEADING.match(visible_heading(line)) for line, quoted in lines):
+        return "multiple", {}        # a quoted block is never the manager's own
+    starts = [i for i, (line, quoted) in enumerate(lines) if not quoted and _HEADING.match(line.strip())]
     if not starts:
         return "absent", {}
     if len(starts) > 1:
         return "multiple", {}
     values: dict = {}
     labels = {label.lower(): label for label in BLOCK_LABELS}
-    for line in lines[starts[0] + 1:]:
+    for line, quoted in lines[starts[0] + 1:]:
         if not line.strip():
             continue
+        if quoted:
+            return "invalid", {}
         m = _BLOCK_LINE.match(line.strip())
         label = labels.get(m.group(1).strip().lower()) if m else None
         if label is None or label in values:

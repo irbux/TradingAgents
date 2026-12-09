@@ -97,9 +97,10 @@ def nth_session_after(day, n: int) -> date | None:
     day = _day(day)
     if day is None or isinstance(n, bool) or not isinstance(n, int) or n < 1 or n > MAX_SESSION_COUNT:
         return None
-    end = min(day + timedelta(days=7 * n + 14), date.fromisoformat(CALENDAR_END))
-    if day >= end or not _in_range(day):
+    last = date.fromisoformat(CALENDAR_END)
+    if not _in_range(day) or day >= last:          # checked before any date arithmetic
         return None
+    end = min(day + timedelta(days=7 * n + 14), last)
     sessions = _sessions_between(day + timedelta(days=1), end)
     if sessions is None or len(sessions) < n:
         return None

@@ -40,8 +40,10 @@ from tradingagents.decision.fields import (
     has_content,
     manager_rating,
     normalize_fields,
+    rendered_rating,
     resolve_horizon,
     review_date,
+    visible_text,
 )
 
 SCHEMA_VERSION = "1.0"
@@ -54,7 +56,7 @@ ACTION_BY_RATING = {"Buy": "buy", "Overweight": "buy", "Hold": "hold", "Underwei
 EMPTY_REPORT_NAMES = ("market", "sentiment", "news", "fundamentals", "investment_plan",
                       "trader_investment_plan", "final_trade_decision")
 REASON_ORDER = (
-    "no_rating", "instrument_identity_unproven", "instrument_not_supported", "evidence_reference_mismatch",
+    "no_rating", "unstructured_manager_answer", "instrument_identity_unproven", "instrument_not_supported", "evidence_reference_mismatch",
     "price_basis_unproven", "missing_target_price", "missing_confidence", "missing_horizon_days",
     "target_inconsistent_with_action", *(f"empty_report:{n}" for n in EMPTY_REPORT_NAMES),
     "analyst_selection_unknown",
@@ -304,7 +306,7 @@ def narrative_words(text: Any) -> int:
         if _MACHINE_LINE.match(line):
             continue
         lines.append(line)
-    return sum(1 for word in " ".join(lines).split() if any(c.isalpha() for c in word))
+    return sum(1 for word in visible_text(" ".join(lines)).split() if any(c.isalpha() for c in word))
 
 
 def _narrative_ok(text: Any) -> bool:
@@ -435,10 +437,24 @@ def build_decision_record(
     # The run's own selection travels with the state (run_settings). Without
     # it, an argument alone cannot say which reports the run required.
     saved = state.get("run_settings")
-    if not (isinstance(saved, dict) and _analysts_ok(saved.get("analysts"))):
-        selection_unknown = True
+    if isinstance(saved, dict) and _analysts_ok(saved.get("analysts")):
+        run_analysts = list(saved["analysts"])
+    else:
+        run_analysts, selection_unknown = [], True
 
-    # 3. Rating.
+    # 1 and 4. Fields: normalized. Only a typed structured answer can supply a
+    # complete buy or sell; the decision text's block must state the same numbers.
+    stored = state.get("decision_fields")
+    if isinstance(stored, dict) and stored:
+        fields, meta = normalize_fields(stored), _stored_meta(stored)
+    else:
+        fields = fields_from_text(text)
+        meta = _stored_meta({})
+        meta["source"] = "decision_text"
+    structured = meta["source"] == "structured"
+
+    # 3. Rating: the typed rating; its rendering is the first line of a structured text.
+    text_rating = rendered_rating(text) if structured else manager_rating(text)
     if "final_rating" in state:
         stored_rating = state["final_rating"]
         rating = stored_rating if stored_rating in RATINGS_5_TIER else RATING_REVIEW
@@ -447,15 +463,8 @@ def build_decision_record(
         rating = manager_rating(text)
     action = action_for(rating)
 
-    # 1 and 4. Fields: normalized; the 3 numbers always as the decision text's block states them.
-    stored = state.get("decision_fields")
-    if isinstance(stored, dict) and stored:
-        fields, meta = normalize_fields(stored), _stored_meta(stored)
-    else:
-        fields = fields_from_text(text)
-        meta = _stored_meta({})
-        meta["source"] = "decision_text"
     fields = resolve_horizon(fields, trade_day)
+    typed = {name: fields[name] for name in _NUMERIC} if structured else dict.fromkeys(_NUMERIC)
     block = resolve_horizon(fields_from_text(text), trade_day)
     differs = [n for n in _NUMERIC if fields[n] != block[n]]
     for name in (*_NUMERIC, "horizon_days_source"):
@@ -488,13 +497,13 @@ def build_decision_record(
             codes.append("cutoff_derived")
         if differs:
             codes.append("fields_differ")
-        if manager_rating(text) != rating:
+        if text_rating != rating:
             codes.append("rating_text_differs")
     valid = not codes
 
     # 9. Reasons and target.
     reasons: list[str] = []
-    if rating not in RATINGS_5_TIER:
+    if rating not in RATINGS_5_TIER or (action == "hold" and text_rating != rating):
         reasons.append("no_rating")
     if status in ("alias_conflict", "asset_type_not_stock"):
         reasons.append("instrument_identity_unproven")
@@ -502,12 +511,17 @@ def build_decision_record(
     if action in ("buy", "sell"):
         if status == "not_supported":
             reasons.append("instrument_not_supported")
+        if not structured:
+            # Owner decision 2026-12-08: free text never gives a complete buy or sell.
+            reasons.append("unstructured_manager_answer")
         reasons += reasons_for(codes)
-        reasons += [f"missing_{name}" for name in _NUMERIC if fields[name] is None]
+        reasons += [f"missing_{name}" for name in _NUMERIC
+                    if fields[name] is None or (structured and typed[name] is None)]
         if valid and target is not None and not target_is_consistent(action, target, observation["price"]):
             reasons.append("target_inconsistent_with_action")
-        # A buy or sell needs the market analyst in the run's selection and its report.
-        if "market" not in required_analysts:
+        # A buy or sell needs the market analyst in the run's own saved selection;
+        # a caller's argument adds required reports but is no evidence of a run.
+        if "market" not in run_analysts:
             reasons.append("empty_report:market")
     reasons += empty_reports(state, required_analysts, meta["source"], fields["empty_fields"])
     if selection_unknown:
@@ -564,6 +578,7 @@ def build_decision_record(
             "horizon_days_source": fields["horizon_days_source"],
             "stored_rating": str(stored_rating)[:40] if stored_rating is not None else None,
             "dropped_settings": dropped or None,
+            "run_analysts": run_analysts if not selection_unknown else None,
         },
     }
     record = _drop_none(record)
@@ -662,10 +677,16 @@ def check_producer_rules(data: Any) -> None:
     # 3. Rating and action.
     if action != action_for(rating):
         defects.append("action is not the map value of rating")
-    if get("complete") is True and (rating not in RATINGS_5_TIER or manager_rating(text) != rating):
+    diagnostics = get("diagnostics") if isinstance(get("diagnostics"), dict) else {}
+    structured = diagnostics.get("source") == "structured"
+    text_rating = rendered_rating(text) if structured else manager_rating(text)
+    if get("complete") is True and (rating not in RATINGS_5_TIER or text_rating != rating):
         defects.append("a complete record needs its rating in decision_text")
-    if "target_price" in data and manager_rating(text) != rating:
+    if "target_price" in data and text_rating != rating:
         defects.append("a record with a target needs its rating in decision_text")
+    if (("target_price" in data or get("complete") is True) and action in ("buy", "sell")
+            and not structured):
+        defects.append("a complete buy or sell or a target needs a structured manager answer")
 
     # 4. Manager fields, from the field block of decision_text.
     block = resolve_horizon(fields_from_text(text), trade_day) if trade_day else None
@@ -711,8 +732,10 @@ def check_producer_rules(data: Any) -> None:
             defects.append("a complete buy or sell needs a listed instrument")
         reports = get("analyst_reports")
         selected = (get("settings") or {}).get("analysts") if isinstance(get("settings"), dict) else None
+        run_analysts = diagnostics.get("run_analysts")
         if not (isinstance(reports, dict) and has_content(reports.get("market"))
-                and isinstance(selected, list) and "market" in selected):
+                and isinstance(selected, list) and "market" in selected
+                and isinstance(run_analysts, list) and "market" in run_analysts):
             defects.append("a complete buy or sell needs the market analyst and its report")
 
     # 8. Hold.

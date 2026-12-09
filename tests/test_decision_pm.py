@@ -116,11 +116,12 @@ def test_structured_failure_then_free_text_makes_two_calls():
 
 
 @pytest.mark.unit
-def test_no_structured_support_makes_at_most_two_free_text_calls():
+def test_an_incomplete_free_text_answer_gets_no_correction():
+    """Fix round 3: free text never gives a complete buy or sell, so a correction cannot help."""
     llm, _ = models(texts=[free_text(target="not provided"), free_text(), free_text()], has_structured=False)
     _, _, fields = pm.decide(llm, None, "prompt", state())
-    assert llm.invoke.call_count == 2
-    assert fields["source"] == "free_text" and fields["retried"] is True and fields["target_price"] == 120.0
+    assert llm.invoke.call_count == 1
+    assert fields["source"] == "free_text" and fields["retried"] is False and fields["target_price"] is None
 
 
 @pytest.mark.unit
@@ -139,22 +140,6 @@ def test_no_structured_answer():
     assert calls(llm, structured_llm) == 2 and llm.invoke.call_count == 0
     assert (fields["retried"], fields["correction_error"]) == (True, "no_structured_answer")
     assert rating == "Overweight" and fields["confidence"] == 0.7 and fields["target_price"] is None
-
-
-@pytest.mark.unit
-@pytest.mark.parametrize("second, code, error_type", [
-    (TimeoutError("slow"), "call_failed", "TimeoutError"),
-    ("", "empty_response", None),
-    ("   \n ", "empty_response", None),
-    (f"{NARRATIVE}\n\nNo rating here.", "unusable_answer", None),
-])
-def test_free_text_correction_errors(second, code, error_type):
-    first = free_text(target="not provided")
-    llm, _ = models(texts=[first, second, free_text()], has_structured=False)
-    text, rating, fields = pm.decide(llm, None, "prompt", state())
-    assert llm.invoke.call_count == 2
-    assert text == first and rating == "Overweight" and fields["target_price"] is None
-    assert (fields["retried"], fields["correction_error"], fields["correction_error_type"]) == (True, code, error_type)
 
 
 @pytest.mark.unit

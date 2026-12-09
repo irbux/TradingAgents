@@ -1,5 +1,8 @@
 """The Portfolio Manager's decision step: 1 call, at most 1 correction, no network.
 
+Only the typed structured answer can give a complete buy or sell. The
+free-text fallback is kept for the report and a Hold, and gets no correction.
+
 ``decide`` reads the decision and its fields, checks a buy or sell against the
 market analyst's own price observation (``check_observation``), and makes 1
 corrective call only when a new answer can make the decision complete. It
@@ -148,30 +151,21 @@ def decide(llm: Any, structured_llm: Any | None, prompt: str, state: dict) -> tu
     checked = observation if valid else None
 
     # 4-7. At most 1 corrective call, only when it can make the decision complete.
+    # A free-text answer never gives a complete buy or sell (owner decision
+    # 2026-12-08), so it gets no correction: the call could not change the outcome.
     retried, error, error_type = False, None, None
     defects = _defects(action, fields, checked)
-    if defects and calls < MAX_CALLS and status == "listed" and valid:
+    if defects and source == "structured" and calls < MAX_CALLS and status == "listed" and valid:
         retried = True
         logger.warning("%s: incomplete decision (%s); asking once for a correction",
                        AGENT_NAME, ", ".join(defects))
         correction = correction_prompt(prompt, defects, checked)
         new = None
-        if source == "structured":
-            corrected = invoke_structured(structured_llm, correction, AGENT_NAME)
-            if corrected is None:
-                error = "no_structured_answer"
-            else:
-                new = _structured_answer(corrected)
+        corrected = invoke_structured(structured_llm, correction, AGENT_NAME)
+        if corrected is None:
+            error = "no_structured_answer"
         else:
-            try:
-                content = llm.invoke(correction).content
-            except Exception as exc:  # noqa: BLE001 - keep the first answer
-                error, error_type = "call_failed", type(exc).__name__
-            else:
-                if not isinstance(content, str) or not content.strip():
-                    error = "empty_response"
-                else:
-                    new = _text_answer(content)
+            new = _structured_answer(corrected)
         if new is not None:
             if new[1] in RATINGS_5_TIER:
                 text, rating, fields = new[0], new[1], resolve_horizon(new[2], trade_date)

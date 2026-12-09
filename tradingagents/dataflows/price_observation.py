@@ -164,7 +164,7 @@ _CAPTURE_ID = re.compile(r"^[0-9a-f]{12}4[0-9a-f]{3}[89ab][0-9a-f]{15}$")
 
 def is_capture_id(value) -> bool:
     """Whether ``value`` has the form of a capture id the wrapper generates."""
-    return isinstance(value, str) and bool(_CAPTURE_ID.match(value))
+    return isinstance(value, str) and _CAPTURE_ID.fullmatch(value) is not None
 
 
 def _malformed(obs: dict) -> bool:

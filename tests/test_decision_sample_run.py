@@ -35,7 +35,9 @@ EXPECTED = {
     "complete": ("buy", True, []),
     "missing-target": ("buy", False, ["missing_target_price"]),
     "inconsistent-target": ("buy", False, ["target_inconsistent_with_action"]),
-    "free-text": ("buy", True, []),
+    "complete-buy": ("buy", True, []),
+    "complete-sell": ("sell", True, []),
+    "free-text": ("buy", False, ["unstructured_manager_answer"]),
     "no-observation": ("buy", False, ["evidence_reference_mismatch"]),
     "provisional": ("buy", False, ["evidence_reference_mismatch"]),
     "historical": ("buy", False, ["price_basis_unproven"]),
@@ -91,7 +93,7 @@ def pm_calls(model) -> int:
     return sum(1 for kind in model.calls if kind == "DecisionFields")
 
 
-# T24: the 11 scenarios.
+# T24: the 13 scenarios (11 of the design note, plus 2 structured complete cases of fix round 3).
 
 @pytest.mark.unit
 @pytest.mark.parametrize("scenario", sample.SCENARIOS)
@@ -109,7 +111,7 @@ def test_each_scenario(tmp_path, scenario):
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("scenario, source", [("complete", "structured"), ("free-text", "free_text")])
+@pytest.mark.parametrize("scenario, source", [("complete", "structured"), ("complete-buy", "structured")])
 def test_a_complete_run(tmp_path, scenario, source):
     state, record, path = sample.run(tmp_path, scenario)
     data = record.as_dict()
@@ -126,6 +128,26 @@ def test_a_complete_run(tmp_path, scenario, source):
     assert set(data["analyst_reports"]) == {"market", "sentiment", "news", "fundamentals"}
     assert state["price_observation"]["capture_id"] == obs["capture_id"]
     assert state["decision_fields"]["observation_capture_id"] == obs["capture_id"]
+
+
+@pytest.mark.unit
+def test_a_free_text_run_is_incomplete(tmp_path):
+    """Owner decision 2026-12-08: a free-text buy is never complete and has no target."""
+    state, record, _ = sample.run(tmp_path, "free-text")
+    data = record.as_dict()
+    assert (data["action"], data["complete"]) == ("buy", False)
+    assert data["incomplete_reasons"] == ["unstructured_manager_answer"] and "target_price" not in data
+    assert data["diagnostics"]["source"] == "free_text" and data["diagnostics"]["unverified_target_price"] == 120.0
+    assert data["confidence"] == 0.7 and data["horizon_days"] == 90
+    assert state["decision_fields"]["retried"] is False
+
+
+@pytest.mark.unit
+def test_a_complete_sell_run(tmp_path):
+    _, record, _ = sample.run(tmp_path, "complete-sell")
+    data = record.as_dict()
+    assert (data["rating"], data["action"], data["complete"], data["target_price"]) == (
+        "Underweight", "sell", True, 95.0)
 
 
 @pytest.mark.unit

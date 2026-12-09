@@ -78,6 +78,8 @@ SCENARIOS = {
     "complete": Scenario(),
     "missing-target": Scenario(decision={"price_target": None}),
     "inconsistent-target": Scenario(decision={"price_target": 90.0}),
+    "complete-buy": Scenario(rating="Buy"),
+    "complete-sell": Scenario(rating="Underweight", decision={"price_target": 95.0}),
     "free-text": Scenario(structured=False),
     "no-observation": Scenario(snapshot=False, decision={"current_price": 90.0, "price_target": 100.0}),
     "provisional": Scenario(clock_start=datetime(2026, 12, 8, 15, 0, 0, tzinfo=UTC)),
