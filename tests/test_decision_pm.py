@@ -112,7 +112,8 @@ def test_structured_failure_then_free_text_makes_two_calls():
     text, rating, fields = pm.decide(llm, structured_llm, "prompt", state())
     assert calls(llm, structured_llm) == 2
     assert fields["source"] == "free_text" and fields["retried"] is False
-    assert rating == "Overweight" and fields["target_price"] is None and fields["fields_block"] == "ok"
+    assert rating == "REVIEW" and fields["text_rating"] == "Overweight"
+    assert fields["target_price"] is None and fields["fields_block"] == "ok"
 
 
 @pytest.mark.unit

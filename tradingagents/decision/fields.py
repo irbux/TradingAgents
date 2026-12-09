@@ -73,33 +73,52 @@ def clean_field_value(value: str) -> str:
 
 class _TextNodes(HTMLParser):
     """The text nodes of an HTML document: no attributes, comments, declarations,
-    processing instructions, or ``script`` and ``style`` content."""
+    processing instructions, or ``script``, ``style`` and ``template`` content.
 
-    _HIDDEN = {"script", "style"}
+    Each part is ``(text, is_code)``: text inside ``code`` or ``pre`` is code.
+    """
+
+    _HIDDEN = {"script", "style", "template"}
+    _CODE = {"code", "pre"}
 
     def __init__(self) -> None:
         super().__init__(convert_charrefs=True)
-        self.parts: list[str] = []
+        self.parts: list[tuple[str, bool]] = []
         self._hidden = 0
+        self._code = 0
 
     def handle_starttag(self, tag, attrs):
         if tag in self._HIDDEN:
             self._hidden += 1
+        elif tag in self._CODE:
+            self._code += 1
 
     def handle_endtag(self, tag):
         if tag in self._HIDDEN and self._hidden:
             self._hidden -= 1
+        elif tag in self._CODE and self._code:
+            self._code -= 1
 
     def handle_data(self, data):
         if not self._hidden:
-            self.parts.append(data)
+            self.parts.append((data, self._code > 0))
 
 
-def _text_nodes(markup: str) -> str:
+def _text_nodes(markup: str) -> list[tuple[str, bool]]:
     parser = _TextNodes()
     parser.feed(markup)
     parser.close()
-    return " ".join(parser.parts)
+    return parser.parts
+
+
+def _raw_html_text(text: str) -> str:
+    """Text that the renderer passed through as raw HTML, read as HTML until it does not change."""
+    for _ in range(4):
+        again = " ".join(part for part, _ in _text_nodes(text))
+        if again == text:
+            break
+        text = again
+    return text
 
 
 @lru_cache(maxsize=1)
@@ -111,22 +130,18 @@ def _renderer():
 
 
 def visible_text(value: Any) -> str:
-    """The text a reader sees in a field, white space collapsed.
+    """The text a reader sees in a field, exactly as written, white space collapsed.
 
-    The field is rendered with the report's Markdown renderer; the text nodes of
-    the rendered HTML are read with an HTML parser. Raw HTML in the field is
-    passed through as text by that renderer, so the text nodes are read as HTML
-    again until nothing changes.
+    The field is rendered once with the report's Markdown renderer and its text
+    nodes are read with an HTML parser. Text the renderer shows as code is
+    visible as it is. Other text can be raw HTML that the renderer passed
+    through as text; it is read as HTML (hidden elements, comments and tags
+    give no text).
     """
     if not isinstance(value, str) or not value.strip():
         return ""
-    text = _text_nodes(_renderer().render(value))
-    for _ in range(4):
-        again = _text_nodes(text)
-        if again == text:
-            break
-        text = again
-    return " ".join(text.split())
+    parts = [text if is_code else _raw_html_text(text) for text, is_code in _text_nodes(_renderer().render(value))]
+    return " ".join(" ".join(parts).split())
 
 
 def has_content(value: Any) -> bool:

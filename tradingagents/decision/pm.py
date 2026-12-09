@@ -16,7 +16,7 @@ from __future__ import annotations
 import logging
 from typing import Any
 
-from tradingagents.agents.rating import RATINGS_5_TIER
+from tradingagents.agents.rating import RATING_REVIEW, RATINGS_5_TIER
 from tradingagents.agents.structured import invoke_structured
 from tradingagents.dataflows import us_sessions
 from tradingagents.dataflows.price_observation import (
@@ -98,8 +98,10 @@ def correction_prompt(prompt: str, defects: list[str], observation: dict | None)
 
 
 def _text_answer(text: Any) -> tuple[str, str, dict]:
+    """A free-text answer has no typed rating: its rating is ``REVIEW`` (owner decision
+    2026-12-08). The rating the text states is kept as ``text_rating``, a diagnostic only."""
     text = text if isinstance(text, str) else ""
-    return text, manager_rating(text), fields_from_text(text)
+    return text, RATING_REVIEW, {**fields_from_text(text), "text_rating": manager_rating(text)}
 
 
 def _structured_answer(decision: Any) -> tuple[str, str, dict]:

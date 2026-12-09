@@ -296,17 +296,21 @@ def label_values(text: str) -> dict:
     return values
 
 
+def _words(text: str) -> int:
+    return sum(1 for word in text.split() if any(c.isalpha() for c in word))
+
+
 def narrative_words(text: Any) -> int:
-    """Words with a letter, after every machine line and the field block are removed."""
+    """Words with a letter in the field's visible text, less those of its machine lines.
+
+    The field goes through ``visible_text`` as it is written. The words of each
+    machine line (rating, field labels, headings, the field block, the trader's
+    closing line) are counted on that line's own visible text and subtracted.
+    """
     if not isinstance(text, str):
         return 0
-    stop = _STOP.search(text)
-    lines = []
-    for line in (text[:stop.start()] if stop and "Decision Fields" in stop.group(0) else text).splitlines():
-        if _MACHINE_LINE.match(line):
-            continue
-        lines.append(line)
-    return sum(1 for word in visible_text(" ".join(lines)).split() if any(c.isalpha() for c in word))
+    machine = sum(_words(visible_text(line)) for line in text.splitlines() if _MACHINE_LINE.match(line))
+    return max(0, _words(visible_text(text)) - machine)
 
 
 def _narrative_ok(text: Any) -> bool:
@@ -314,7 +318,7 @@ def _narrative_ok(text: Any) -> bool:
 
 
 def _plan_ok(text: Any, marker: str, required: tuple[str, ...]) -> bool:
-    if not isinstance(text, str):
+    if not has_content(text):          # the one visibility rule, on the field as written
         return False
     if re.search(rf"^\*\*{marker}\*\*:", text, re.M):
         values = label_values(text)
@@ -323,7 +327,7 @@ def _plan_ok(text: Any, marker: str, required: tuple[str, ...]) -> bool:
 
 
 def _sentiment_ok(text: Any) -> bool:
-    if not isinstance(text, str):
+    if not has_content(text):
         return False
     body = [line for line in text.splitlines()
             if not re.match(r"^\s*\**(Overall Sentiment|Confidence):", line, re.I)]
@@ -683,6 +687,10 @@ def check_producer_rules(data: Any) -> None:
     diagnostics = get("diagnostics") if isinstance(get("diagnostics"), dict) else {}
     structured = diagnostics.get("source") == "structured"
     # The direction comes only from the typed rating; the text never supplies it.
+    # A directional rating or action, complete or not, needs the stored typed rating.
+    directional = (rating in RATINGS_5_TIER and action_for(rating) != "hold") or action in ("buy", "sell")
+    if directional and (not structured or diagnostics.get("stored_rating") != rating):
+        defects.append("a directional rating or action needs a structured answer with its stored typed rating")
     if ("target_price" in data or get("complete") is True) and not structured:
         defects.append("a complete record or a target needs a structured manager answer")
     rendered = rendered_rating(text) if structured else RATING_REVIEW
