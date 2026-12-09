@@ -2,14 +2,15 @@ from langchain_core.prompts import ChatPromptTemplate, MessagesPlaceholder
 
 from tradingagents.agents.analysts.turn import take_turn
 from tradingagents.agents.context import get_instrument_context_from_state, get_language_instruction
-from tradingagents.agents.tools import get_indicators, get_stock_data, get_verified_market_snapshot
+from tradingagents.agents.observed_tools import observation_update, observed_market_snapshot
+from tradingagents.agents.tools import get_indicators, get_stock_data
 from tradingagents.dataflows.indicator_registry import render_prompt_section
 
 # The tools this analyst is offered; its tool node is built from the same tuple.
 TOOLS = (
     get_stock_data,
     get_indicators,
-    get_verified_market_snapshot,
+    observed_market_snapshot,  # get_verified_market_snapshot, its price captured (trada-0002)
 )
 
 
@@ -62,6 +63,7 @@ Write a very detailed and nuanced report of the trends you observe. Provide spec
         return {
             "messages": [result],
             "market_report": report,
+            **observation_update(state["messages"], result),
         }
 
     return market_analyst_node

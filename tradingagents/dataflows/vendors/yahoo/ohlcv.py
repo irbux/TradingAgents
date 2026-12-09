@@ -1,9 +1,11 @@
+import io
 import logging
 import os
 
 import pandas as pd
 import yfinance as yf
 
+from tradingagents.dataflows import acquisition
 from tradingagents.dataflows.config import get_config
 from tradingagents.dataflows.errors import NoMarketDataError
 from tradingagents.dataflows.files import replace_file
@@ -143,7 +145,7 @@ def _assert_ohlcv_not_stale(
         )
 
 
-def _cache_is_fresh(data_file, as_of_dt, now) -> bool:
+def _cache_is_fresh(data_file, as_of_dt, now, written_at: float | None = None) -> bool:
     """Whether the symbol's cached download can serve this request.
 
     The file holds the download made on the day it was written, so it serves
@@ -152,7 +154,9 @@ def _cache_is_fresh(data_file, as_of_dt, now) -> bool:
     whose ``Close`` is not the closing price, and row inspection cannot tell it
     from a final one (#1150).
     """
-    written = pd.Timestamp.fromtimestamp(os.path.getmtime(data_file))
+    if written_at is None:
+        written_at = os.path.getmtime(data_file)
+    written = pd.Timestamp.fromtimestamp(written_at)
     if written.date() != now.date():
         return False
     return as_of_dt.date() < now.date() or (now - written).total_seconds() <= OHLCV_CACHE_TTL_SECONDS
@@ -198,15 +202,23 @@ def load_ohlcv(symbol: str, as_of_date: str, fill_gaps: bool = True) -> pd.DataF
     # re-fetch rather than serving the poisoned file forever.
     data = None
     if os.path.exists(data_file):
-        cached = pd.read_csv(data_file, on_bad_lines="skip", encoding="utf-8")
+        # Read through one handle; its generation dates the bytes and their freshness (trada-0002).
+        try:
+            with open(data_file, "rb") as handle:
+                raw, read_stat, stable = acquisition.read_cache(handle, data_file)
+        except FileNotFoundError:
+            raw = None
+        cached = pd.read_csv(io.BytesIO(raw), on_bad_lines="skip", encoding="utf-8") if raw else pd.DataFrame()
         if (
             not cached.empty
             and "Close" in cached.columns
-            and _cache_is_fresh(data_file, as_of_dt, now)
+            and _cache_is_fresh(data_file, as_of_dt, now, read_stat.st_mtime)
         ):
             data = cached
+            acquisition.report_cache_read(read_stat, raw, stable)
 
     if data is None:
+        started = acquisition.fetch_started()
         # yf.download catches every error, a rate limit included, and returns
         # an empty frame. Ticker.history raises the rate limit, so it is retried.
         downloaded = yf_retry(lambda: yf.Ticker(canonical).history(
@@ -221,7 +233,12 @@ def load_ohlcv(symbol: str, as_of_date: str, fill_gaps: bool = True) -> pd.DataF
         # Only cache real data — never persist an empty frame.
         if downloaded.empty or "Close" not in downloaded.columns:
             raise_for_empty(symbol, canonical, "price rows")
-        replace_file(data_file, lambda temp: downloaded.to_csv(temp, index=False, encoding="utf-8"))
+        def write(temp):
+            downloaded.to_csv(temp, index=False, encoding="utf-8")
+            acquisition.remember_written(temp, started)
+
+        replace_file(data_file, write)
+        acquisition.report_fresh_fetch(started)
         data = downloaded
 
     data = _clean_dataframe(data)

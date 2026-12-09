@@ -3,6 +3,8 @@ from typing import Annotated
 from langgraph.graph import MessagesState
 from typing_extensions import TypedDict
 
+from tradingagents.dataflows.price_observation import keep_first
+
 
 # Researcher team state
 class InvestDebateState(TypedDict):
@@ -68,6 +70,8 @@ class AgentState(MessagesState):
     ]
     final_trade_decision: Annotated[str, "Final decision from the Portfolio Manager"]
     final_rating: Annotated[str, "The Portfolio Manager's 5-tier rating, or REVIEW when it has none"]
+    price_observation: Annotated[dict, keep_first]  # written once, by the market analyst (trada-0002)
+    decision_fields: Annotated[dict, "The Portfolio Manager's numeric decision fields (target, confidence, horizon) and how they were obtained"]
     past_context: Annotated[str, "Memory log context for the Portfolio Manager (same-ticker decisions + cross-ticker lessons), written by the Memory Log step"]
     memory_note: Annotated[str, "What the Memory Log step could not settle or read this run, for the report; empty when all went well"]
     portfolio_context: Annotated[str, "Caller-supplied holdings and cash, rendered at run start; empty when not provided"]
