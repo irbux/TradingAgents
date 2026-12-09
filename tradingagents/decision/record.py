@@ -387,6 +387,22 @@ def _ordered(reasons: list[str]) -> list[str]:
     return sorted(unique, key=lambda r: REASON_ORDER.index(r) if r in REASON_ORDER else len(REASON_ORDER))
 
 
+def typed_rating(state: Any) -> str:
+    """The run's rating: the stored, recognized typed rating of a structured answer, else ``REVIEW``.
+
+    The one rating rule (owner decisions 2026-12-08 and 2026-12-09). The record
+    builder uses it, and the graph applies it to every completed state, fresh or
+    resumed, before it writes memory and returns the signal. A rating that a
+    text states is never used; it is a diagnostic only.
+    """
+    if not isinstance(state, dict):
+        return RATING_REVIEW
+    stored = state.get("decision_fields")
+    structured = isinstance(stored, dict) and bool(stored) and _stored_meta(stored)["source"] == "structured"
+    rating = state.get("final_rating")
+    return rating if structured and rating in RATINGS_5_TIER else RATING_REVIEW
+
+
 def _stored_meta(stored: dict) -> dict:
     def text(key, allowed=None, limit=80):
         value = stored.get(key)
@@ -460,8 +476,8 @@ def build_decision_record(
     # 3. Rating (owner decision 2026-12-08): only the stored, recognized typed rating of a
     # structured answer gives a direction. The text never does; its rating is a diagnostic.
     stored_rating = state.get("final_rating")
-    typed_rating = stored_rating if structured and stored_rating in RATINGS_5_TIER else None
-    rating = typed_rating or RATING_REVIEW
+    rating = typed_rating(state)
+    has_typed_rating = rating != RATING_REVIEW
     action = action_for(rating)
     # The structured rendering states the typed rating on its first line.
     text_rating = rendered_rating(text) if structured else RATING_REVIEW
@@ -510,7 +526,7 @@ def build_decision_record(
     # incomplete, a Hold included; a structured answer needs its typed rating.
     if not structured:
         reasons.append("unstructured_manager_answer")
-    elif typed_rating is None:
+    elif not has_typed_rating:
         reasons.append("missing_typed_rating")
     if rating not in RATINGS_5_TIER or (action == "hold" and text_rating != rating):
         reasons.append("no_rating")

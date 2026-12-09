@@ -30,7 +30,8 @@ def test_record_decision_appends_a_pending_entry(tmp_path):
     graph = _bare_graph(tmp_path)
     graph.record_decision("NVDA", "2026-01-10", {"final_trade_decision": "Rating: Buy\n\nBuy NVDA."})
     entries = graph.memory_log.load_entries()
-    assert [(e["ticker"], e["pending"], e["rating"]) for e in entries] == [("NVDA", True, "Buy")]
+    # trada-0002: a state without a typed structured rating is logged as REVIEW.
+    assert [(e["ticker"], e["pending"], e["rating"]) for e in entries] == [("NVDA", True, "REVIEW")]
 
 
 @pytest.mark.unit
