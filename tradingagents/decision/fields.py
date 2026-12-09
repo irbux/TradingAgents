@@ -111,14 +111,41 @@ def _text_nodes(markup: str) -> list[tuple[str, bool]]:
     return parser.parts
 
 
-def _raw_html_text(text: str) -> str:
+class _RawHtml(_TextNodes):
+    """One raw-HTML pass over all text nodes of one field, in document order.
+
+    Inline Markdown splits a raw element across text nodes (``<template>**x**</template>``),
+    so 1 parser reads them all and keeps the hidden-element state from node to node.
+    Code text is never read as HTML: it does not open or close an element, and it
+    is visible unless it lies inside a hidden element. Raw ``code`` tags do not make code.
+    """
+
+    _CODE: set[str] = set()
+
+    def add_code(self, text: str) -> None:
+        if not self._hidden:
+            self.parts.append((text, True))
+
+
+def _raw_html_pass(parts: list[tuple[str, bool]]) -> list[tuple[str, bool]]:
+    parser = _RawHtml()
+    for text, is_code in parts:
+        if is_code:
+            parser.add_code(text)
+        else:
+            parser.feed(text)
+    parser.close()
+    return parser.parts
+
+
+def _raw_html_parts(parts: list[tuple[str, bool]]) -> list[tuple[str, bool]]:
     """Text that the renderer passed through as raw HTML, read as HTML until it does not change."""
     for _ in range(4):
-        again = " ".join(part for part, _ in _text_nodes(text))
-        if again == text:
+        again = _raw_html_pass(parts)
+        if again == parts:
             break
-        text = again
-    return text
+        parts = again
+    return parts
 
 
 @lru_cache(maxsize=1)
@@ -136,12 +163,13 @@ def visible_text(value: Any) -> str:
     nodes are read with an HTML parser. Text the renderer shows as code is
     visible as it is. Other text can be raw HTML that the renderer passed
     through as text; it is read as HTML (hidden elements, comments and tags
-    give no text).
+    give no text). One parser reads all such text of the field in order, so a
+    hidden element stays hidden when inline Markdown splits it.
     """
     if not isinstance(value, str) or not value.strip():
         return ""
-    parts = [text if is_code else _raw_html_text(text) for text, is_code in _text_nodes(_renderer().render(value))]
-    return " ".join(" ".join(parts).split())
+    parts = _raw_html_parts(_text_nodes(_renderer().render(value)))
+    return " ".join(" ".join(text for text, _ in parts).split())
 
 
 def has_content(value: Any) -> bool:
