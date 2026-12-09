@@ -178,9 +178,14 @@ def test_an_invisible_structured_narrative_through_the_graph(tmp_path, monkeypat
 @pytest.mark.unit
 @pytest.mark.parametrize("value", EMPTY_DOCUMENTS + VISIBLE_DOCUMENTS + ["<br />", "1.", "---"])
 def test_the_content_rule_uses_the_reports_renderer(value):
+    # The content rule tokenizes with the report's configuration, raw HTML on (trada-0010).
     from tradingagents.report_html import _markdown
 
-    assert f._renderer().render(value) == _markdown().render(value)
+    md, report = f._tokenizer(), _markdown()
+    assert {**md.options, "html": False} == dict(report.options) and md.options["html"] is True
+    assert md.get_active_rules() == report.get_active_rules()
+    if "<" not in value:
+        assert [(t.type, t.content) for t in md.parse(value)] == [(t.type, t.content) for t in report.parse(value)]
 
 
 # Item 3: free-text Holds are incomplete.

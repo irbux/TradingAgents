@@ -14,6 +14,7 @@ BichengWang/TradingAgents#79 (``cli/report_fields.py``).
 
 from __future__ import annotations
 
+import html
 import math
 import re
 import unicodedata
@@ -71,105 +72,85 @@ def clean_field_value(value: str) -> str:
     return value.strip().strip("*").strip()
 
 
-class _TextNodes(HTMLParser):
-    """The text nodes of an HTML document: no attributes, comments, declarations,
-    processing instructions, or ``script``, ``style`` and ``template`` content.
+class _HtmlToken(HTMLParser):
+    """The tags and text of 1 raw HTML token, read on its own.
 
-    Each part is ``(text, is_code)``: text inside ``code`` or ``pre`` is code.
+    Each event is ``("start", tag)``, ``("end", tag)`` or ``("data", text)``.
+    Comments, declarations and processing instructions give no event.
     """
-
-    _HIDDEN = {"script", "style", "template"}
-    _CODE = {"code", "pre"}
 
     def __init__(self) -> None:
         super().__init__(convert_charrefs=True)
-        self.parts: list[tuple[str, bool]] = []
-        self._hidden = 0
-        self._code = 0
+        self.events: list[tuple[str, str]] = []
 
     def handle_starttag(self, tag, attrs):
-        if tag in self._HIDDEN:
-            self._hidden += 1
-        elif tag in self._CODE:
-            self._code += 1
+        self.events.append(("start", tag))
 
     def handle_endtag(self, tag):
-        if tag in self._HIDDEN and self._hidden:
-            self._hidden -= 1
-        elif tag in self._CODE and self._code:
-            self._code -= 1
+        self.events.append(("end", tag))
 
     def handle_data(self, data):
-        if not self._hidden:
-            self.parts.append((data, self._code > 0))
+        self.events.append(("data", data))
 
 
-def _text_nodes(markup: str) -> list[tuple[str, bool]]:
-    parser = _TextNodes()
-    parser.feed(markup)
+def _html_events(content: str) -> list[tuple[str, str]]:
+    parser = _HtmlToken()
+    parser.feed(content)
     parser.close()
-    return parser.parts
+    return parser.events
 
 
-class _RawHtml(_TextNodes):
-    """One raw-HTML pass over all text nodes of one field, in document order.
-
-    Inline Markdown splits a raw element across text nodes (``<template>**x**</template>``),
-    so 1 parser reads them all and keeps the hidden-element state from node to node.
-    Code text is never read as HTML: it does not open or close an element, and it
-    is visible unless it lies inside a hidden element. Raw ``code`` tags do not make code.
-    """
-
-    _CODE: set[str] = set()
-
-    def add_code(self, text: str) -> None:
-        if not self._hidden:
-            self.parts.append((text, True))
-
-
-def _raw_html_pass(parts: list[tuple[str, bool]]) -> list[tuple[str, bool]]:
-    parser = _RawHtml()
-    for text, is_code in parts:
-        if is_code:
-            parser.add_code(text)
-        else:
-            parser.feed(text)
-    parser.close()
-    return parser.parts
-
-
-def _raw_html_parts(parts: list[tuple[str, bool]]) -> list[tuple[str, bool]]:
-    """Text that the renderer passed through as raw HTML, read as HTML until it does not change."""
-    for _ in range(4):
-        again = _raw_html_pass(parts)
-        if again == parts:
-            break
-        parts = again
-    return parts
+_HIDDEN = {"script", "style", "template"}
+_CODE_TOKENS = {"code_inline", "fence", "code_block"}
 
 
 @lru_cache(maxsize=1)
-def _renderer():
-    # The report's own Markdown renderer and configuration (tradingagents/report_html.py).
+def _tokenizer():
+    # The report's Markdown configuration (tradingagents/report_html.py), with raw
+    # HTML on: raw HTML becomes its own html_inline and html_block tokens.
     from tradingagents.report_html import _markdown
 
-    return _markdown()
+    md = _markdown()
+    md.options["html"] = True
+    return md
+
+
+def _tokens(tokens):
+    for token in tokens:
+        yield token
+        if token.children:
+            yield from _tokens(token.children)
 
 
 def visible_text(value: Any) -> str:
     """The text a reader sees in a field, exactly as written, white space collapsed.
 
-    The field is rendered once with the report's Markdown renderer and its text
-    nodes are read with an HTML parser. Text the renderer shows as code is
-    visible as it is. Other text can be raw HTML that the renderer passed
-    through as text; it is read as HTML (hidden elements, comments and tags
-    give no text). One parser reads all such text of the field in order, so a
-    hidden element stays hidden when inline Markdown splits it.
+    The field is read as Markdown tokens in document order. Raw HTML is read as
+    HTML, 1 token at a time: a ``template``, ``script`` or ``style`` element
+    hides everything up to its end tag, also across inline Markdown and code.
+    Comments and tags give no text. Plain text never becomes a tag. Text the
+    renderer shows as code is visible as it is. The pieces are joined with
+    spaces, as the rendered text nodes were.
     """
     if not isinstance(value, str) or not value.strip():
         return ""
-    parts = _raw_html_parts(_text_nodes(_renderer().render(value)))
-    return " ".join(" ".join(text for text, _ in parts).split())
+    parts: list[str] = []
+    hidden = 0
+    for token in _tokens(_tokenizer().parse(value)):
+        if token.type in ("html_inline", "html_block"):
+            for kind, item in _html_events(token.content):
+                if kind == "data":
+                    if not hidden:
+                        parts.append(item)
+                elif item in _HIDDEN:
+                    hidden = hidden + 1 if kind == "start" else max(0, hidden - 1)
+        elif hidden:
+            continue
+        elif token.type == "text":
+            parts.append(html.unescape(token.content))
+        elif token.type in _CODE_TOKENS:
+            parts.append(token.content)
+    return " ".join(" ".join(parts).split())
 
 
 def has_content(value: Any) -> bool:
