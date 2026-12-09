@@ -20,6 +20,7 @@ from tradingagents.agents.context import (
 from tradingagents.agents.structured import NO_EXTERNAL_TOOLS, bind_structured
 from tradingagents.decision.fields import DecisionFields
 from tradingagents.decision.pm import OUTPUT_LINES, context_lines, decide
+from tradingagents.decision.prompts import PLAIN_MARKDOWN
 
 
 def create_portfolio_manager(llm):
@@ -76,7 +77,7 @@ Write these sections, in this order, starting with the rating on its own line:
 - **Investment Thesis**: the evidence that decided it, what would change it, and the source or calculation supporting the price target
 {OUTPUT_LINES}
 
-{NO_EXTERNAL_TOOLS}{get_language_instruction()}"""
+{NO_EXTERNAL_TOOLS}{get_language_instruction()}{PLAIN_MARKDOWN}"""
 
         # The typed rating is the decision; the rendered text only carries it.
         # Read back from text, a rating the thesis quotes could replace it.

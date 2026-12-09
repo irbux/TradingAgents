@@ -246,7 +246,7 @@ def test_a_markup_only_structured_narrative_through_the_graph(tmp_path, monkeypa
         decision={"executive_summary": "<br>", "investment_thesis": "<hr>"}))
     _, record, _ = sample.run(tmp_path, "complete")
     assert record["complete"] is False and "target_price" not in record.as_dict()
-    assert "empty_report:final_trade_decision" in record["incomplete_reasons"]
+    assert "raw_html_in_report:final_trade_decision" in record["incomplete_reasons"]
 
 
 @pytest.mark.unit
@@ -261,7 +261,7 @@ def test_markup_only_plans_are_empty():
     final = ds.state(investment_plan="**Recommendation**: Buy\n\n**Rationale**: <br>\n\n**Strategic Actions**: <p></p>",
                      trader_investment_plan="<br />\n<hr>")
     reasons = build(final)["incomplete_reasons"]
-    assert "raw_html_in_report:investment_plan" in reasons and "empty_report:trader_investment_plan" in reasons
+    assert "raw_html_in_report:investment_plan" in reasons and "raw_html_in_report:trader_investment_plan" in reasons
 
 
 # Item 4: capture id.

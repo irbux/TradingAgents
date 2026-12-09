@@ -349,30 +349,48 @@ def _decision_ok(text: Any, fields_source: str | None, empty_fields: list) -> bo
     return _narrative_ok(text)
 
 
-def empty_reports(state: dict, required_analysts: list[str], fields_source, empty_fields) -> list[str]:
-    """The reasons of the required reports: ``raw_html_in_report`` or ``empty_report``.
+PLAN_NAMES = ("investment_plan", "trader_investment_plan", "final_trade_decision")
 
-    Reports and plans are plain Markdown. A required field with raw HTML is
-    broken, whatever else it holds; it gets only the raw HTML reason.
+
+def report_reasons(texts: dict, required_analysts: Any, *, market_gate: bool = False, ok: dict | None = None) -> list[str]:
+    """The single reason of each required field: ``raw_html_in_report`` or ``empty_report``.
+
+    The builder and the writer both use it. ``texts`` maps a record name
+    (``market`` ... ``final_trade_decision``) to its text; a missing name has no
+    text. The required fields are the selected analysts' reports, the 2 plans and
+    the final decision. Reports and plans are plain Markdown: a field with raw
+    HTML is broken. ``ok`` maps a name to its content check; without it, only raw
+    HTML is checked. ``market_gate``: a buy or sell without market in the saved
+    selection gets ``empty_report:market`` and no other market reason. An
+    unselected report is never read.
     """
-    checks = []
-    for key in ("market", "social", "news", "fundamentals"):
-        if key in required_analysts:
-            name, state_key = ANALYST_REPORTS[key]
-            checks.append((name, state_key, _sentiment_ok if key == "social" else has_content))
-    checks += [
-        ("investment_plan", "investment_plan",
-         lambda t: _plan_ok(t, "Rationale", ("Rationale", "Strategic Actions"))),
-        ("trader_investment_plan", "trader_investment_plan", lambda t: _plan_ok(t, "Reasoning", ("Reasoning",))),
-        ("final_trade_decision", "final_trade_decision", lambda t: _decision_ok(t, fields_source, empty_fields)),
-    ]
-    reasons = []
-    for name, state_key, ok in checks:
-        if has_raw_html(state.get(state_key)):
+    required = required_analysts if isinstance(required_analysts, list) else []
+    names = [name for key, (name, _) in ANALYST_REPORTS.items() if key in required] + list(PLAN_NAMES)
+    reasons = ["empty_report:market"] if market_gate else []
+    for name in names:
+        if name == "market" and market_gate:
+            continue
+        text = texts.get(name)
+        if has_raw_html(text):
             reasons.append(f"raw_html_in_report:{name}")
-        elif not ok(state.get(state_key)):
+        elif ok is not None and not ok[name](text):
             reasons.append(f"empty_report:{name}")
     return reasons
+
+
+def empty_reports(state: dict, required_analysts: list[str], fields_source, empty_fields,
+                  market_gate: bool = False) -> list[str]:
+    """The reasons of the required reports of a state (``report_reasons``)."""
+    texts = {name: state.get(key) for name, key in ANALYST_REPORTS.values()}
+    texts.update({name: state.get(name) for name in PLAN_NAMES})
+    ok = {name: has_content for name, _ in ANALYST_REPORTS.values()}
+    ok.update({
+        "sentiment": _sentiment_ok,
+        "investment_plan": lambda t: _plan_ok(t, "Rationale", ("Rationale", "Strategic Actions")),
+        "trader_investment_plan": lambda t: _plan_ok(t, "Reasoning", ("Reasoning",)),
+        "final_trade_decision": lambda t: _decision_ok(t, fields_source, empty_fields),
+    })
+    return report_reasons(texts, required_analysts, market_gate=market_gate, ok=ok)
 
 
 # ---------------------------------------------------------------------------
@@ -551,11 +569,10 @@ def build_decision_record(
                     if fields[name] is None or (structured and typed[name] is None)]
         if valid and target is not None and not target_is_consistent(action, target, observation["price"]):
             reasons.append("target_inconsistent_with_action")
-        # A buy or sell needs the market analyst in the run's own saved selection;
-        # a caller's argument adds required reports but is no evidence of a run.
-        if "market" not in run_analysts:
-            reasons.append("empty_report:market")
-    reasons += empty_reports(state, required_analysts, meta["source"], fields["empty_fields"])
+    # A buy or sell needs the market analyst in the run's own saved selection;
+    # a caller's argument adds required reports but is no evidence of a run.
+    market_gate = action in ("buy", "sell") and "market" not in run_analysts
+    reasons += empty_reports(state, required_analysts, meta["source"], fields["empty_fields"], market_gate)
     if selection_unknown:
         reasons.append("analyst_selection_unknown")
     reasons = _ordered(reasons)
@@ -564,8 +581,9 @@ def build_decision_record(
     published = action in ("buy", "sell") and valid and target is not None and not reasons
     # The observation is a record property only when it passed and the cutoff is the decision's own.
     observed = valid and cutoff_source == "decision" and isinstance(observation, dict)
+    # A report with raw HTML is kept, so the writer can check its reason.
     analyst_reports = {name: state[key] for name, key in ANALYST_REPORTS.values()
-                       if isinstance(state.get(key), str) and has_content(state[key])}
+                       if isinstance(state.get(key), str) and (has_content(state[key]) or has_raw_html(state[key]))}
 
     record = {
         "schema_version": SCHEMA_VERSION,
@@ -775,11 +793,24 @@ def check_producer_rules(data: Any) -> None:
                 and isinstance(run_analysts, list) and "market" in run_analysts):
             defects.append("a complete buy or sell needs the market analyst and its report")
 
-    # 7a. Plain Markdown: a complete record holds no raw HTML in its reports or decision text.
-    if get("complete") is True:
-        reports = get("analyst_reports")
-        if any(has_raw_html(v) for v in (*(reports.values() if isinstance(reports, dict) else ()), text)):
-            defects.append("a complete record cannot hold raw HTML in a report or decision_text")
+    # 7a. Plain Markdown: the raw HTML reasons of the required fields the record holds (report_reasons).
+    reports = get("analyst_reports") if isinstance(get("analyst_reports"), dict) else {}
+    settings = get("settings") if isinstance(get("settings"), dict) else {}
+    run_analysts = diagnostics.get("run_analysts")
+    market_gate = action in ("buy", "sell") and not (isinstance(run_analysts, list) and "market" in run_analysts)
+    selected = settings.get("analysts") if isinstance(settings.get("analysts"), list) else []
+    expected = set(report_reasons({**reports, "final_trade_decision": text}, selected, market_gate=market_gate))
+    if expected - set(reasons):
+        missing = ", ".join(sorted(expected - set(reasons)))
+        defects.append(f"a required field holds raw HTML without its reason ({missing})")
+    seen = {r.split(":", 1)[1] for r in reasons if isinstance(r, str) and r.startswith("raw_html_in_report:")}
+    if any(f"empty_report:{name}" in reasons for name in seen):
+        defects.append("a field has both an empty_report and a raw_html_in_report reason")
+    held = {name for key, (name, _) in ANALYST_REPORTS.items() if key in selected} | {"final_trade_decision"}
+    if market_gate:
+        held.discard("market")
+    if any(f"raw_html_in_report:{name}" in reasons and f"raw_html_in_report:{name}" not in expected for name in held):
+        defects.append("a raw_html_in_report reason names a field without raw HTML")
 
     # 8. Hold.
     if action == "hold" and "target_price" in data:

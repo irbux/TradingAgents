@@ -73,8 +73,6 @@ def clean_field_value(value: str) -> str:
 
 _CODE_TOKENS = {"code_inline", "fence", "code_block"}
 _HTML_TOKENS = {"html_inline", "html_block"}
-# The only raw HTML a report can hold: a line break or a rule, in any letter case.
-_ALLOWED_HTML = re.compile(r"^<(?:br|hr)\s*/?>$", re.I)
 
 
 @lru_cache(maxsize=1)
@@ -98,21 +96,15 @@ def _tokens(value: str):
 
 
 def has_raw_html(value: Any) -> bool:
-    """Whether a field holds raw HTML: an HTML token that is not ``<br>`` or ``<hr>``.
+    """Whether a field holds raw HTML: any ``html_inline`` or ``html_block`` token.
 
-    Reports and plans are plain Markdown. Tags, comments and declarations are
-    raw HTML. HTML shown as code (inline, fenced or indented) and escaped text
+    Reports and plans are plain Markdown. Every tag (``<br>`` and ``<hr>``
+    included), comment and declaration is raw HTML. HTML shown as code (inline, fenced or indented) and escaped text
     (``&lt;b&gt;``) are not.
     """
     if not isinstance(value, str) or "<" not in value:
         return False
-    return any(t.type in _HTML_TOKENS and not _allowed_html(t.content) for t in _tokens(value))
-
-
-def _allowed_html(content: str) -> bool:
-    # An HTML block runs to a blank line: every line of it must be an allowed tag.
-    lines = [line.strip() for line in content.splitlines() if line.strip()]
-    return bool(lines) and all(_ALLOWED_HTML.match(line) for line in lines)
+    return any(t.type in _HTML_TOKENS for t in _tokens(value))
 
 
 def visible_text(value: Any) -> str:

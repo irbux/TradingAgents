@@ -1,8 +1,9 @@
 """Reports and plans are plain Markdown: raw HTML makes a required field broken (trada-0010).
 
-Owner decision 2026-12-09. A required field with an HTML token other than
-``<br>`` or ``<hr>`` gives ``raw_html_in_report:<field>`` and no target. HTML
-shown as code and escaped text are plain visible text.
+Owner decisions 2026-12-09. A required field with any HTML token, ``<br>`` and
+``<hr>`` included, gives ``raw_html_in_report:<field>`` and no target. HTML shown
+as code and escaped text are plain visible text. The builder and the writer use
+the same required fields (``report_reasons``).
 """
 
 import pytest
@@ -20,6 +21,7 @@ from tradingagents.decision.record import (
     check_producer_rules,
     narrative_words,
 )
+from tradingagents.decision.writer import write_decision_file
 
 pytestmark = pytest.mark.unit
 
@@ -55,6 +57,14 @@ RAW_HTML = [
     pytest.param("<?xml version='1.0'?> Revenue grew", id="processing-instruction"),
     pytest.param("<br class=\"x\"> Revenue grew", id="br-with-attribute"),
     pytest.param("<hr>\nRevenue grew", id="text-in-hr-block"),
+    # No exception for line breaks and rules (owner decision, extra round).
+    pytest.param("line one<br>line two", id="br"),
+    pytest.param("a<BR/>b", id="br-upper"),
+    pytest.param("x<br />y", id="br-spaced"),
+    pytest.param("Revenue grew\n\n<hr>\n\nMargins held", id="hr"),
+    pytest.param("Revenue grew\n\n<HR/>", id="hr-upper"),
+    pytest.param("<hr><br>\n\nMargins held", id="adjacent-hr-br"),
+    pytest.param("<hr>\n```html\n<b>x</b>\n```", id="hr-before-fence"),
 ]
 
 
@@ -134,11 +144,6 @@ CONTROLS = [
     pytest.param("plain text", "plain text", id="plain-text"),
     pytest.param("R&**D** spending rose", "R& D spending rose", id="r-and-d"),
     pytest.param("**bold** text", "bold text", id="bold"),
-    pytest.param("line one<br>line two", "line one line two", id="br"),
-    pytest.param("a<BR/>b", "a b", id="br-upper"),
-    pytest.param("x<br />y", "x y", id="br-spaced"),
-    pytest.param("Revenue grew\n\n<hr>\n\nMargins held", "Revenue grew Margins held", id="hr"),
-    pytest.param("Revenue grew\n\n<HR/>", "Revenue grew", id="hr-upper"),
     pytest.param("`<template>`", "<template>", id="inline-code"),
     pytest.param("```html\n<template>x</template>\n```", "<template>x</template>", id="fenced-code"),
     pytest.param("    <div>indented</div>", "<div>indented</div>", id="indented-code"),
@@ -225,3 +230,79 @@ def test_a_character_reference_keeps_word_boundaries_at_the_threshold():
 ])
 def test_narrative_words_are_as_on_the_base(value, words):
     assert narrative_words(value) == words
+
+
+# Extra round (owner decision 2026-12-09): one required-field rule for the builder and the writer.
+
+SPAN = "Revenue <span>rose</span>"
+
+
+def test_the_writer_refuses_an_incomplete_record_without_its_raw_html_reason(tmp_path):
+    final = ds.state(market_report=f"{ds.NARRATIVE} {SPAN}", fields={"price_target": None})
+    data = build_decision_record(final, now=ds.NOW).as_dict()
+    assert data["incomplete_reasons"] == ["missing_target_price", "raw_html_in_report:market"]
+    assert write_decision_file(data, tmp_path / "ok").exists()
+
+    data["incomplete_reasons"] = ["missing_target_price"]     # a legacy record without the reason
+    with pytest.raises(DecisionContractError, match=r"raw HTML without its reason \(raw_html_in_report:market\)"):
+        write_decision_file(data, tmp_path / "refused")
+    assert not (tmp_path / "refused").exists()
+
+
+def test_the_writer_refuses_a_raw_html_reason_for_a_plain_field(tmp_path):
+    data = build_decision_record(ds.state(fields={"price_target": None}), now=ds.NOW).as_dict()
+    data["incomplete_reasons"] = ["missing_target_price", "raw_html_in_report:market"]
+    with pytest.raises(DecisionContractError, match="names a field without raw HTML"):
+        write_decision_file(data, tmp_path)
+
+
+@pytest.mark.parametrize("news", [SPAN, "<div>rose</div>"])
+def test_an_unselected_raw_report_does_not_change_a_rebuild(tmp_path, news):
+    final = ds.state(news_report=news, run_settings={"analysts": ["market"]})
+    record = build_decision_record(final, now=ds.NOW)
+    data = record.as_dict()
+    assert (data["complete"], data["incomplete_reasons"], data["target_price"]) == (True, [], 120.0)
+    assert write_decision_file(record, tmp_path).exists()
+
+
+def test_a_market_report_outside_the_saved_selection_gets_one_reason(tmp_path):
+    # The caller requires market, the run did not select it, and the report has raw HTML.
+    final = ds.state(market_report=f"{ds.NARRATIVE} {SPAN}", run_settings={"analysts": ["news"]})
+    record = build_decision_record(final, settings={"analysts": ["market", "news"]}, now=ds.NOW)
+    data = record.as_dict()
+    assert [r for r in data["incomplete_reasons"] if r.endswith(":market")] == ["empty_report:market"]
+    assert "target_price" not in data and write_decision_file(record, tmp_path / "ok").exists()
+
+    data["incomplete_reasons"] = sorted({*data["incomplete_reasons"], "raw_html_in_report:market"},
+                                        key=REASON_ORDER.index)
+    with pytest.raises(DecisionContractError, match="both an empty_report and a raw_html_in_report"):
+        write_decision_file(data, tmp_path / "refused")
+
+
+def test_a_raw_report_without_visible_text_is_kept_for_the_writer():
+    # The record keeps the raw report, so the writer can check its reason.
+    data = build_decision_record(ds.state(market_report="<!-- note -->"), now=ds.NOW).as_dict()
+    assert data["incomplete_reasons"] == ["raw_html_in_report:market"]
+    assert data["analyst_reports"]["market"] == "<!-- note -->"
+
+
+# The agents that write a required field are told to write plain Markdown (owner decision 2026-12-09).
+
+def test_each_writing_agent_is_told_to_write_plain_markdown(tmp_path):
+    from tradingagents.decision.prompts import PLAIN_MARKDOWN
+
+    assert PLAIN_MARKDOWN.strip() == "Write plain Markdown only and do not include any HTML tags."
+    prompts = []
+    model = sample.model_for(sample.SCENARIOS["complete"])
+    model.on_call = lambda kind, messages: prompts.append(str(messages))
+    _, record, _ = sample.run(tmp_path, "complete", model)
+    assert (record["complete"], record["target_price"]) == (True, 120.0)
+    for marker in ("tasked with analyzing financial markets",          # market analyst
+                   "financial market sentiment analyst",               # sentiment analyst
+                   "You are a news researcher",                        # news analyst
+                   "analyzing fundamental information",                # fundamentals analyst
+                   "As the Research Manager",                          # investment plan
+                   "You are a trading agent",                          # trader plan
+                   "As the Portfolio Manager"):                        # final decision
+        found = [p for p in prompts if marker in p]
+        assert found and all(PLAIN_MARKDOWN.strip() in p for p in found), marker
